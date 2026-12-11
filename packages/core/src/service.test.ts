@@ -17,6 +17,7 @@ import { type RunResult, loginShell } from './exec.js'
 import type { SpawnFn } from './logTailer.js'
 import { Operations } from './operations.js'
 import { PtyBroker } from './ptyBroker.js'
+import { CLUSTER_READ_TIMEOUT_MS } from './reconciler.js'
 import { Service } from './service.js'
 import { StateStore } from './stateStore.js'
 
@@ -1372,14 +1373,11 @@ describe('Service', () => {
     contextNs = 'panels'
     runner.mockClear()
     await svc.reconcileAll()
-    expect(runner).toHaveBeenCalledWith('kubectl', [
-      'get',
-      'pods',
-      '-o',
-      'json',
-      '-n',
-      'saibhushan',
-    ])
+    expect(runner).toHaveBeenCalledWith(
+      'kubectl',
+      ['get', 'pods', '-o', 'json', '-n', 'saibhushan'],
+      { timeoutMs: CLUSTER_READ_TIMEOUT_MS },
+    )
 
     // stop purges in the pinned namespace, then releases the pin…
     runner.mockClear()

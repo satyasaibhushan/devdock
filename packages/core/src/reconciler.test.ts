@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
+  CLUSTER_READ_TIMEOUT_MS,
   Reconciler,
   deriveStatus,
   matchDeployments,
@@ -283,6 +284,22 @@ describe('Reconciler', () => {
     }))
   }
 
+  it('stops querying the cluster for the rest of a pass once a read times out', async () => {
+    const runner = vi.fn(async () => ({ code: -1, stdout: '', stderr: '', timedOut: true }))
+    const reconciler = new Reconciler(runner)
+    const cache = newClusterCache()
+    const first = await reconciler.reconcileWorkload(repo, false, cache, '')
+    const other = await reconciler.reconcileWorkload(
+      { ...repo, name: 'other', namespace: 'elsewhere' },
+      false,
+      cache,
+      '',
+    )
+    expect(runner).toHaveBeenCalledTimes(1)
+    expect(first.unreachable).toBe(true)
+    expect(other.unreachable).toBe(true)
+  })
+
   it('exposes a dead session even while its pod is retrying', async () => {
     const runner = clusterRunner(
       JSON.stringify({
@@ -336,7 +353,9 @@ describe('Reconciler', () => {
       )
       const state = await new Reconciler(runner).reconcile(repo, false)
       expect(state.workloads[0]?.url).toBe('https://svc.example/svc')
-      expect(runner).toHaveBeenCalledWith('kubectl', ['get', 'ingress', '-o', 'json', '-n', 'ns'])
+      expect(runner).toHaveBeenCalledWith('kubectl', ['get', 'ingress', '-o', 'json', '-n', 'ns'], {
+        timeoutMs: CLUSTER_READ_TIMEOUT_MS,
+      })
     },
   )
 
@@ -411,8 +430,16 @@ describe('Reconciler', () => {
     })
     const runner = clusterRunner(podsJson)
     const state = await new Reconciler(runner).reconcile(repo, true)
-    expect(runner).toHaveBeenCalledWith('kubectl', ['get', 'pods', '-o', 'json', '-n', 'ns'])
-    expect(runner).toHaveBeenCalledWith('kubectl', ['get', 'deployments', '-o', 'json', '-n', 'ns'])
+    expect(runner).toHaveBeenCalledWith('kubectl', ['get', 'pods', '-o', 'json', '-n', 'ns'], {
+      timeoutMs: CLUSTER_READ_TIMEOUT_MS,
+    })
+    expect(runner).toHaveBeenCalledWith(
+      'kubectl',
+      ['get', 'deployments', '-o', 'json', '-n', 'ns'],
+      {
+        timeoutMs: CLUSTER_READ_TIMEOUT_MS,
+      },
+    )
     expect(state.status).toBe('RUNNING_MANAGED')
     expect(state.pods).toHaveLength(1)
   })

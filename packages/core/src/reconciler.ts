@@ -14,7 +14,15 @@ import type {
 } from './types.js'
 import { assembleState } from './workloads.js'
 
-type Runner = (cmd: string, args: string[], opts?: { cwd?: string }) => Promise<RunResult>
+type Runner = (
+  cmd: string,
+  args: string[],
+  opts?: { cwd?: string; timeoutMs?: number },
+) => Promise<RunResult>
+
+/** Cap on one cluster read. A hung API server (VPN down, cluster gone) must
+ *  fail the read, not leave kubectl processes piling up behind every tick. */
+export const CLUSTER_READ_TIMEOUT_MS = 15_000
 
 /** Derive a repo's lifecycle status from observed pods + session (spec §6 table). */
 export function deriveStatus(
@@ -210,6 +218,9 @@ export interface ClusterCache {
   pods: Map<string, PodInfo[] | null>
   deployments: Map<string, DeploymentInfo[] | null>
   ingresses: Map<string, Map<string, string>>
+  /** Set once a read times out: the cluster isn't answering, so every further
+   *  read this pass fails fast instead of waiting out its own timeout. */
+  unreachable?: boolean
   /** Every name that can claim pods/deployments this pass (repo, member, and
    *  workload-scoped names) — lets attribution give the longest name priority. */
   knownNames?: string[]
@@ -221,6 +232,17 @@ export function newClusterCache(): ClusterCache {
 
 export class Reconciler {
   constructor(private readonly runner: Runner = run) {}
+
+  /** `undefined` = the read failed or was skipped because the cluster already
+   *  timed out this pass. */
+  private async read(args: string[], cache: ClusterCache): Promise<RunResult | undefined> {
+    if (cache.unreachable) return undefined
+    const r = await this.runner('kubectl', args, { timeoutMs: CLUSTER_READ_TIMEOUT_MS }).catch(
+      () => undefined,
+    )
+    if (r?.timedOut) cache.unreachable = true
+    return r
+  }
 
   /** Reconcile one repo against the cluster + its tmux session. A single-workload
    *  view; multi-workload repos reconcile each workload's scoped clone and
@@ -287,7 +309,7 @@ export class Reconciler {
     if (ingresses === undefined) {
       const args = ['get', 'ingress', '-o', 'json']
       if (repo.namespace) args.push('-n', repo.namespace)
-      const r = await this.runner('kubectl', args).catch(() => undefined)
+      const r = await this.read(args, cache)
       // Links are optional; a failed read must not affect lifecycle decisions.
       ingresses = !r || r.code !== 0 ? new Map() : parseIngressUrls(r.stdout)
       cache.ingresses.set(key, ingresses)
@@ -304,7 +326,7 @@ export class Reconciler {
       const args = ['get', 'pods', '-o', 'json']
       if (repo.namespace) args.push('-n', repo.namespace)
       if (repo.selector) args.push('-l', repo.selector)
-      const r = await this.runner('kubectl', args).catch(() => undefined)
+      const r = await this.read(args, cache)
       pods = !r || r.code !== 0 ? null : parsePods(r.stdout)
       cache.pods.set(key, pods)
     }
@@ -326,7 +348,7 @@ export class Reconciler {
     if (deployments === undefined) {
       const args = ['get', 'deployments', '-o', 'json']
       if (repo.namespace) args.push('-n', repo.namespace)
-      const r = await this.runner('kubectl', args).catch(() => undefined)
+      const r = await this.read(args, cache)
       deployments = !r || r.code !== 0 ? null : parseDeployments(r.stdout)
       cache.deployments.set(key, deployments)
     }

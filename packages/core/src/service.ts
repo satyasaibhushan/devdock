@@ -279,6 +279,7 @@ export class Service {
   private readonly shellWatches = new Map<string, NodeJS.Timeout>()
   private readonly replicaRequests = new Map<string, Promise<ReplicaRecord>>()
   private timer?: NodeJS.Timeout
+  private reconcilePass?: Promise<RepoState[]>
   private authTimer?: NodeJS.Timeout
   private gcTimer?: NodeJS.Timeout
   /** kubectl calls that hit the API server, behind the auth gate. */
@@ -2212,7 +2213,19 @@ export class Service {
     }
   }
 
-  async reconcileAll(): Promise<RepoState[]> {
+  /** One pass at a time. The loop ticks on a fixed interval; when the cluster
+   *  is slow a pass outlasts the tick, and overlapping passes multiply kubectl
+   *  processes. Callers that arrive mid-pass share the running one. */
+  reconcileAll(): Promise<RepoState[]> {
+    if (this.reconcilePass) return this.reconcilePass
+    const pass = this.reconcilePassOnce().finally(() => {
+      this.reconcilePass = undefined
+    })
+    this.reconcilePass = pass
+    return pass
+  }
+
+  private async reconcilePassOnce(): Promise<RepoState[]> {
     const authSync = this.auth.syncContext?.()
     if (authSync) await authSync.catch(() => undefined)
     this.pruneMissingCheckouts()
