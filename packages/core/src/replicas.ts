@@ -41,6 +41,11 @@ export function nextReplicaId(parentId: string, isTaken: (id: string) => boolean
 }
 
 export const CACHE_SEED_VAR = 'DEVDOCK_CACHE_SEED'
+export const REPLICA_INGRESS_VAR = 'DEVDOCK_REPLICA_INGRESS'
+
+export function replicaIngressHostPrefix(id: string): string {
+  return `${id}.devdock.`
+}
 
 /** A replica's copy of one parent config: same document (comments and anchors
  *  preserved) with the project renamed — `<replicaId>-<type>` for a member
@@ -53,13 +58,37 @@ export const CACHE_SEED_VAR = 'DEVDOCK_CACHE_SEED'
  *  pins a tag derived from its own name and builds it via deploy first. */
 export function generateReplicaConfig(
   parentYaml: string,
-  opts: { replicaId: string; workloadType?: string; imageTag?: string; cacheSeed?: string },
+  opts: {
+    replicaId: string
+    workloadType?: string
+    imageTag?: string
+    cacheSeed?: string
+    preserveIngressPath?: boolean
+  },
 ): string {
   const doc = parseDocument(parentYaml)
   const parentName = doc.get('name')
   const replicaName = opts.workloadType ? `${opts.replicaId}-${opts.workloadType}` : opts.replicaId
   doc.setIn(['name'], replicaName)
-  doc.setIn(['vars', 'INGRESS_PATH'], opts.replicaId)
+  if (opts.preserveIngressPath) {
+    // The shared service chart also sets VMOCK_OPS_APP_NAME from this path.
+    // Freeze the checkout's project name inside the path, leaving other vars
+    // for DevSpace to resolve under the selected workload and namespace.
+    const path = doc.getIn(['vars', 'INGRESS_PATH'], true)
+    const freezeName = (value: string) =>
+      value.replaceAll('${DEVSPACE_NAME}', String(parentName ?? opts.replicaId))
+    if (isMap(path)) {
+      const fallback = path.get('default')
+      if (typeof fallback === 'string') path.set('default', freezeName(fallback))
+    } else {
+      const configured = isScalar(path) ? path.value : undefined
+      const value = typeof configured === 'string' ? configured : '${DEVSPACE_NAME}'
+      doc.setIn(['vars', 'INGRESS_PATH'], freezeName(value))
+    }
+    doc.setIn(['vars', REPLICA_INGRESS_VAR], opts.replicaId)
+  } else {
+    doc.setIn(['vars', 'INGRESS_PATH'], opts.replicaId)
+  }
   if (opts.imageTag !== undefined) doc.setIn(['vars', 'IMAGE_TAG'], opts.imageTag)
   // An own-image replica's first build seeds its layer cache from the parent's
   // (read by devdock's tuned overlay; an unused plain var otherwise).
@@ -162,8 +191,9 @@ export function ingressPathOf(configYaml: string): string {
   const path = typeof raw === 'string' ? raw : (raw as { default?: unknown } | undefined)?.default
   // A value with unresolved interpolation (e.g. `${DEVSPACE_NAME}`) can't be
   // used verbatim; fall back to the project name it resolves to in practice.
-  if (typeof path === 'string' && path.trim() && !path.includes('${')) return path.trim()
-  return typeof js?.name === 'string' ? js.name : ''
+  const name = typeof js?.name === 'string' ? js.name : ''
+  const resolved = typeof path === 'string' ? path.trim().replaceAll('${DEVSPACE_NAME}', name) : ''
+  return resolved && !resolved.includes('${') ? resolved : name
 }
 
 /** Alias Ingress giving a replica its own URL path on the shared hostname.

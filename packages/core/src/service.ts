@@ -25,6 +25,7 @@ import {
   ingressPathOf,
   nextReplicaId,
   replicaCheckoutPath,
+  replicaIngressHostPrefix,
   replicaIsolationProblems,
 } from './replicas.js'
 import { SandboxController, type SandboxControllerStatus } from './sandboxController.js'
@@ -55,7 +56,11 @@ import {
   loadWorkflowConfig,
   verifyEndpoint,
 } from './workflow.js'
-import { canReusePullSecret, markPullSecretRefreshed } from './workloadConfig.js'
+import {
+  canReusePullSecret,
+  markPullSecretRefreshed,
+  usesGuidelinesServiceIngress,
+} from './workloadConfig.js'
 import {
   assembleState,
   resolveWorkload,
@@ -1557,8 +1562,10 @@ export class Service {
       if (parent.members?.length) {
         for (const member of parent.members) {
           const type = member.workloadType ?? member.id
-          const generated = generateReplicaConfig(readFileSync(member.configPath, 'utf8'), {
+          const yaml = readFileSync(member.configPath, 'utf8')
+          const generated = generateReplicaConfig(yaml, {
             replicaId: id,
+            preserveIngressPath: usesGuidelinesServiceIngress(yaml),
             workloadType: type,
             // Default: the parent's tag — code arrives via sync, so the
             // replica runs on the parent's base image.
@@ -1582,8 +1589,10 @@ export class Service {
           parent.codeArea === 'frontend'
             ? `${namespace ?? ''}-${parent.name}`
             : `${namespace ?? ''}-${parent.name}-\${WORKLOAD_TYPE}`
-        const generated = generateReplicaConfig(readFileSync(parent.configPath, 'utf8'), {
+        const yaml = readFileSync(parent.configPath, 'utf8')
+        const generated = generateReplicaConfig(yaml, {
           replicaId: id,
+          preserveIngressPath: usesGuidelinesServiceIngress(yaml),
           imageTag: ownTag ?? parentTag,
           ...(ownTag ? { cacheSeed: parentTag } : {}),
         })
@@ -1876,12 +1885,15 @@ export class Service {
     const parentMember = parent ? scopeRepo(parent, parent.defaultWorkload) : undefined
     // The shared hostname comes from an existing chart-created ingress —
     // the replica's own, else the parent's (they serve the same host).
-    const host = await this.ingressHost(ns, [member.name, parentMember?.name])
-    if (!host) return
-    let parentPath = rec.parentId
-    if (parentMember) {
+    const chart = await this.chartIngress(ns, [member.name, parentMember?.name])
+    if (!chart) return
+    const prefix = replicaIngressHostPrefix(rec.id)
+    const isolated = chart.host.startsWith(prefix)
+    const host = isolated ? chart.host.slice(prefix.length) : chart.host
+    let parentPath = isolated ? chart.path : undefined
+    if (!parentPath && parentMember) {
       try {
-        parentPath = ingressPathOf(readFileSync(parentMember.configPath, 'utf8')) || rec.parentId
+        parentPath = ingressPathOf(readFileSync(parentMember.configPath, 'utf8'))
       } catch {
         /* fall back to the parent id */
       }
@@ -1890,7 +1902,7 @@ export class Service {
       replicaId: rec.id,
       namespace: ns,
       host,
-      parentIngressPath: parentPath,
+      parentIngressPath: parentPath || rec.parentId,
       serviceName: member.name,
     })
     // exec has no stdin, so apply goes through a manifest file.
@@ -1903,17 +1915,19 @@ export class Service {
     this.hubFor(rec.id).push(`✓ url alias ready: https://${host}/${rec.id}/`)
   }
 
-  /** A hostname served by an ingress in the namespace, preferring ingresses
-   *  named after the given workloads (exact or `<name>-…`). */
-  private async ingressHost(
+  /** The chart ingress for the replica, or its parent's while it deploys. */
+  private async chartIngress(
     ns: string,
     preferredNames: (string | undefined)[],
-  ): Promise<string | undefined> {
+  ): Promise<{ host: string; path?: string } | undefined> {
     const r = await this.kubectl('kubectl', ['get', 'ingress', '-o', 'json', '-n', ns]).catch(
       () => undefined,
     )
     if (!r || r.code !== 0) return undefined
-    let items: { metadata?: { name?: string }; spec?: { rules?: { host?: string }[] } }[]
+    let items: {
+      metadata?: { name?: string }
+      spec?: { rules?: { host?: string; http?: { paths?: { path?: string }[] } }[] }
+    }[]
     try {
       items = (JSON.parse(r.stdout)?.items ?? []) as typeof items
     } catch {
@@ -1921,11 +1935,15 @@ export class Service {
     }
     for (const want of preferredNames) {
       if (!want) continue
-      const hit = items.find(
-        (i) => i.metadata?.name === want || i.metadata?.name?.startsWith(`${want}-`),
-      )
-      const host = hit?.spec?.rules?.find((rule) => rule.host)?.host
-      if (host) return host
+      const hit =
+        items.find((i) => i.metadata?.name === want) ??
+        items.find(
+          (i) => i.metadata?.name?.startsWith(`${want}-`) && !i.metadata.name.endsWith('-alias'),
+        )
+      const rule = hit?.spec?.rules?.find((rule) => rule.host)
+      if (rule?.host) {
+        return { host: rule.host, path: rule.http?.paths?.[0]?.path?.replace(/^\/+|\/+$/g, '') }
+      }
     }
     return undefined
   }

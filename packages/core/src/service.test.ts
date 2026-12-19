@@ -2207,61 +2207,78 @@ describe('Service replicas', () => {
     expect(svc.listReplicas()).toEqual([])
   })
 
-  it('applies the alias ingress once replica pods appear, then marks it done', async () => {
-    makeParent()
-    const podsJson = JSON.stringify({
-      items: [
-        {
-          metadata: { name: 'parent-r1-api-abc' },
-          status: { phase: 'Running', containerStatuses: [{ ready: true, restartCount: 0 }] },
-        },
-      ],
-    })
-    let ingressJson = JSON.stringify({
-      items: [
-        { metadata: { name: 'parent-r1-api' }, spec: { rules: [{ host: 'api-ns.example.dev' }] } },
-      ],
-    })
-    const applied: string[][] = []
-    const runner = vi.fn(async (cmd: string, args: string[]): Promise<RunResult> => {
-      if (cmd === 'kubectl' && args[0] === 'apply') {
-        applied.push(args)
-        return { code: 0, stdout: '', stderr: '' }
-      }
-      if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'ingress')
-        return { code: 0, stdout: ingressJson, stderr: '' }
-      if (cmd === 'kubectl' && args[0] === 'get')
-        return {
-          code: 0,
-          stdout: args[1] === 'deployments' ? '{"items":[]}' : podsJson,
-          stderr: '',
+  it.each([false, true])(
+    'applies the alias ingress and reports the shared URL (isolated chart host: %s)',
+    async (isolated) => {
+      makeParent()
+      const podsJson = JSON.stringify({
+        items: [
+          {
+            metadata: { name: 'parent-r1-api-abc' },
+            status: { phase: 'Running', containerStatuses: [{ ready: true, restartCount: 0 }] },
+          },
+        ],
+      })
+      let ingressJson = JSON.stringify({
+        items: [
+          {
+            metadata: { name: 'parent-r1-api' },
+            spec: {
+              rules: [
+                isolated
+                  ? {
+                      host: 'parent-r1.devdock.api-ns.example.dev',
+                      http: { paths: [{ path: '/rendered-parent-path' }] },
+                    }
+                  : { host: 'api-ns.example.dev' },
+              ],
+            },
+          },
+        ],
+      })
+      const applied: string[][] = []
+      const runner = vi.fn(async (cmd: string, args: string[]): Promise<RunResult> => {
+        if (cmd === 'kubectl' && args[0] === 'apply') {
+          applied.push(args)
+          return { code: 0, stdout: '', stderr: '' }
         }
-      if (cmd === loginShell && args[1]?.includes('devspace print'))
-        return { code: 0, stdout: fakeDevspacePrint(args[1]), stderr: '' }
-      return { code: 0, stdout: '', stderr: '' }
-    })
-    const { svc } = newService(runner)
-    await svc.createReplica('parent', 'feature-x')
-    await new Promise((r) => setTimeout(r, 20)) // let the background start's reconcile settle
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'ingress')
+          return { code: 0, stdout: ingressJson, stderr: '' }
+        if (cmd === 'kubectl' && args[0] === 'get')
+          return {
+            code: 0,
+            stdout: args[1] === 'deployments' ? '{"items":[]}' : podsJson,
+            stderr: '',
+          }
+        if (cmd === loginShell && args[1]?.includes('devspace print'))
+          return { code: 0, stdout: fakeDevspacePrint(args[1]), stderr: '' }
+        return { code: 0, stdout: '', stderr: '' }
+      })
+      const { svc } = newService(runner)
+      await svc.createReplica('parent', 'feature-x')
+      await new Promise((r) => setTimeout(r, 20)) // let the background start's reconcile settle
 
-    await svc.reconcileAll()
-    expect(applied.length).toBeGreaterThanOrEqual(1)
-    const afterFirst = applied.length
-    const manifest = readFileSync(String(applied[0]?.[2]), 'utf8')
-    expect(manifest).toContain('name: parent-r1-alias')
-    expect(manifest).toContain('namespace: ns')
-    expect(manifest).toContain('rewrite-target: /parent/$2') // parent INGRESS_PATH
-    expect(manifest).toContain('host: api-ns.example.dev')
-    expect(manifest).toContain('path: /parent-r1(/|$)(.*)')
-    expect(svc.listReplicas()[0]?.ingressApplied).toBe(true)
+      await svc.reconcileAll()
+      expect(applied.length).toBeGreaterThanOrEqual(1)
+      const afterFirst = applied.length
+      const manifest = readFileSync(String(applied[0]?.[2]), 'utf8')
+      expect(manifest).toContain('name: parent-r1-alias')
+      expect(manifest).toContain('namespace: ns')
+      expect(manifest).toContain(
+        `rewrite-target: /${isolated ? 'rendered-parent-path' : 'parent'}/$2`,
+      )
+      expect(manifest).toContain('host: api-ns.example.dev')
+      expect(manifest).toContain('path: /parent-r1(/|$)(.*)')
+      expect(svc.listReplicas()[0]?.ingressApplied).toBe(true)
 
-    ingressJson = JSON.stringify({ items: [parseYaml(manifest)] })
-    const states = await svc.reconcileAll() // marked applied, later passes skip it
-    expect(
-      states.find((s) => s.repo.id === 'parent-r1')?.workloads.find((w) => w.type === 'api')?.url,
-    ).toBe('https://api-ns.example.dev/parent-r1/')
-    expect(applied.length).toBe(afterFirst)
-  })
+      ingressJson = JSON.stringify({ items: [parseYaml(manifest)] })
+      const states = await svc.reconcileAll() // marked applied, later passes skip it
+      expect(
+        states.find((s) => s.repo.id === 'parent-r1')?.workloads.find((w) => w.type === 'api')?.url,
+      ).toBe('https://api-ns.example.dev/parent-r1/')
+      expect(applied.length).toBe(afterFirst)
+    },
+  )
 
   it("a replica's pods never count as its parent's (longest name wins)", async () => {
     makeParent()

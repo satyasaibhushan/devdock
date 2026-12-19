@@ -184,6 +184,16 @@ describe('replicaIsolationProblems', () => {
 })
 
 describe('ingressPathOf', () => {
+  it('keeps the upstream project prefix in a shared chart replica', () => {
+    const parent = 'name: parent\nvars:\n  INGRESS_PATH: ${DEVSPACE_NAME}-api\n'
+    const generated = generateReplicaConfig(parent, {
+      replicaId: 'parent-r1',
+      preserveIngressPath: true,
+    })
+    expect(ingressPathOf(generated)).toBe('parent-api')
+    expect(parseYaml(generated).vars.DEVDOCK_REPLICA_INGRESS).toBe('parent-r1')
+  })
+
   it('reads vars.INGRESS_PATH', () => {
     expect(ingressPathOf(MEMBER_CONFIG)).toBe('career-service-agents')
   })

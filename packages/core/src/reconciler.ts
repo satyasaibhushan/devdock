@@ -4,6 +4,7 @@
 import { type RunResult, run } from './exec.js'
 import { parseIngressUrls } from './ingressUrl.js'
 import { lifecycleActions } from './lifecycle.js'
+import { replicaIngressHostPrefix } from './replicas.js'
 import type {
   DeploymentInfo,
   PodInfo,
@@ -277,10 +278,14 @@ export class Reconciler {
       : undefined
     // Prefix matching can attribute a sandbox's `<name>-sb1-…` deployment to this
     // repo, so the ingress named exactly after the repo wins.
-    const url =
-      aliasUrl ??
+    const chartUrl =
       ingresses.get(repo.name) ??
       deployments.map((d) => ingresses.get(d.name.replace(/-devspace$/, ''))).find(Boolean)
+    const url =
+      aliasUrl ??
+      (repo.parentId && chartUrl?.startsWith(`https://${replicaIngressHostPrefix(repo.id)}`)
+        ? undefined
+        : chartUrl)
     const ws: WorkloadState = {
       type,
       ...(url ? { url } : {}),

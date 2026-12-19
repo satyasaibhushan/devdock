@@ -16,7 +16,7 @@ import {
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { isSeq, parseDocument, parse as parseYaml } from 'yaml'
-import { CACHE_SEED_VAR } from './replicas.js'
+import { CACHE_SEED_VAR, REPLICA_INGRESS_VAR, replicaIngressHostPrefix } from './replicas.js'
 import type { Repo } from './types.js'
 
 /** Shared guidelines templates devdock knows how to speed up, keyed by the
@@ -105,6 +105,13 @@ export function guidelinesTemplate(configText: string): Template | undefined {
   return guidelinesImport(configText)?.template
 }
 
+/** These template deployments take both the path and host from the shared chart. */
+export function usesGuidelinesServiceIngress(configText: string): boolean {
+  if (guidelinesTemplate(configText) !== 'non-ui') return false
+  const repo = parseYamlSafe(configText) as ConfigShape | undefined
+  return !repo?.deployments?.default && !repo?.deployments?.api
+}
+
 /** DevSpace's own checkout of a git import (`<url as dashes>-<branch>`). */
 export function guidelinesCacheDir(git: string, branch: string): string {
   const root =
@@ -142,12 +149,25 @@ function overlayPlan(repo: Repo): OverlayPlan | undefined {
   ) as ConfigShape | undefined
   patches.push(...localChartPatches(template, repoDoc))
   if (imp.template === 'ui') patches.push(...noSyncWaitPatches(repoDoc))
+  const replica = repoDoc.vars?.[REPLICA_INGRESS_VAR]
+  if (imp.template === 'non-ui' && typeof replica === 'string') {
+    // Leave the chart's path and the pod's app-name env on the parent prefix.
+    // A separate host avoids registering a second copy of the parent's path.
+    for (const deployment of ['default', 'api']) {
+      patches.push({
+        op: 'replace',
+        path: `deployments.${deployment}.helm.values.service.ingress.host`,
+        value: `${replicaIngressHostPrefix(replica)}\${INGRESS_HOSTNAME}`,
+      })
+    }
+  }
   patches.push(...preferNodePatches(repo.preferNodes, repoDoc, template))
   const pullSecrets = template?.pullSecrets !== undefined || repoDoc.pullSecrets !== undefined
   return { text, imp, patches, pullSecrets }
 }
 
 type ConfigShape = {
+  vars?: Record<string, unknown>
   pullSecrets?: unknown
   deployments?: Record<string, { helm?: { chart?: { git?: unknown } } }>
   dev?: Record<string, { sync?: unknown[]; patches?: unknown[] }>

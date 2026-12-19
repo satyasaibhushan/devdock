@@ -148,6 +148,31 @@ imports:
       '--cache-from=type=registry,ref=${AWS_ECR_DEVSPACE_REPO}:ns-web',
     )
   })
+  it('isolates chart ingress hosts while leaving the app path on the parent prefix', () => {
+    const repo = fixture()
+    const config = uiConfig.replace('./devspace/ui', './devspace/non-ui')
+    writeFileSync(
+      repo.configPath,
+      `${config}vars:\n  INGRESS_PATH: parent\n  DEVDOCK_REPLICA_INGRESS: parent-r1\n`,
+    )
+    prepareWorkloadConfig(repo)
+    const overlay = parseYaml(readFileSync(workloadConfigPath(repo), 'utf8'))
+    expect(overlay.vars.INGRESS_PATH).toBe('parent')
+    const patches = overlay.profiles.find((p: { name: string }) => p.name === 'devdock').patches
+    expect(patches).toEqual([
+      {
+        op: 'replace',
+        path: 'deployments.default.helm.values.service.ingress.host',
+        value: 'parent-r1.devdock.${INGRESS_HOSTNAME}',
+      },
+      {
+        op: 'replace',
+        path: 'deployments.api.helm.values.service.ingress.host',
+        value: 'parent-r1.devdock.${INGRESS_HOSTNAME}',
+      },
+    ])
+  })
+
   it('never replaces a file it did not generate', () => {
     const repo = fixture()
     writeFileSync(repo.configPath, uiConfig)
