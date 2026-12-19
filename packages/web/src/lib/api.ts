@@ -87,7 +87,14 @@ export interface Operation {
   namespace: string
   action: Verb | 'verify'
   state: 'active' | 'succeeded' | 'failed' | 'interrupted'
-  stage: 'checking' | 'deploying' | 'starting' | 'stopping' | 'waiting' | 'verifying'
+  stage:
+    | 'checking'
+    | 'waiting-for-aws-sign-in'
+    | 'deploying'
+    | 'starting'
+    | 'stopping'
+    | 'waiting'
+    | 'verifying'
   createdAt: number
   updatedAt: number
   checks: CheckResult[]

@@ -1487,6 +1487,38 @@ describe('Service', () => {
     expect(svc.logs('svc-a').some((l) => l.includes('did not complete in time'))).toBe(true)
   })
 
+  it('shows pending AWS sign-in on the restart receipt before deploying', async () => {
+    const runner = cannedRunner(READY_PODS, false)
+    let finishAuth = (_: { ok: boolean; message: string }) => {}
+    const awsCreds = {
+      configured: () => true,
+      fresh: () => false,
+      warm: (onSignInPending: () => void) => {
+        onSignInPending()
+        return new Promise((resolve) => {
+          finishAuth = resolve
+        })
+      },
+    } as unknown as AwsCreds
+    const svc = new Service(
+      { roots: [root], stateFile },
+      { runner, awsCreds, streamSpawner: fakeStreamSpawner().spawner },
+    )
+    svc.rescan()
+    await svc.reconcileAll()
+
+    const op = await svc.beginOperation('svc-a', 'restart')
+    await vi.waitFor(() => {
+      const snapshot = svc.getOperation(op.id)
+      expect(snapshot).toMatchObject({ stage: 'waiting-for-aws-sign-in', state: 'active' })
+      expect(snapshot.logs.at(-1)?.message).toContain('devdock_auth_status')
+    })
+    expect(runner.mock.calls.some(([, args]) => args[1]?.includes('devspace deploy'))).toBe(false)
+    finishAuth({ ok: false, message: 'AWS sign-in did not complete in time' })
+    await vi.waitFor(() => expect(svc.getOperation(op.id).state).toBe('failed'))
+    expect(svc.getOperation(op.id).logs.at(-1)?.message).toContain('did not complete in time')
+  })
+
   it('starts normally once the AWS credential warms', async () => {
     const runner = cannedRunner('{"items":[]}', false)
     const warm = vi.fn(async () => ({ ok: true }))

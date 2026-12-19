@@ -959,10 +959,17 @@ export class Service {
    *  refreshes it silently through the OIDC refresh token — a browser sign-in
    *  happens only when that token is gone/expired, and single-flight even then. */
   private async ensureAwsCreds(key: string): Promise<RunResult | null> {
+    const operationId = this.lifecycleOperations.get(key)
     const quiet = !this.awsCreds.configured() || this.awsCreds.fresh()
     const hub = this.hubFor(key)
     if (!quiet) hub.push('! AWS credential being refreshed')
-    const r = await this.awsCreds.warm()
+    const r = await this.awsCreds.warm(() => {
+      const message = 'Waiting for AWS sign-in. Open the sign-in URL from devdock_auth_status.'
+      hub.push(`! ${message}`)
+      if (operationId && this.operations.get(operationId).state === 'active') {
+        this.operations.update(operationId, { stage: 'waiting-for-aws-sign-in' }, message)
+      }
+    })
     if (r.ok) {
       if (!quiet) hub.push('✓ aws auth ok')
       return null
@@ -985,7 +992,6 @@ export class Service {
     if (checks.some((c) => c.status !== 'passed'))
       return { code: 2, stdout: '', stderr: 'Machine prerequisites did not pass' }
     if (cancelled()) return cancellation
-    this.operationStage(id, workload, 'starting')
     // `dev` needs AWS only to mint the pull-secret token; with a fresh secret in
     // the namespace it runs without it, so an expired AWS sign-in does not
     // block reattaching or starting a session.
@@ -1006,6 +1012,7 @@ export class Service {
     if (this.ownership)
       await this.ownership.claim({ ...repo, namespace: repo.namespace || 'default' })
     if (cancelled()) return cancellation
+    this.operationStage(id, workload, 'starting')
     this.recordLifecycle(id, workload)
     const hub = this.hubFor(key)
     const pipeFile = this.devLogPath(key)

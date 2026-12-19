@@ -10,6 +10,7 @@ type PhaseTiming = { durationMs: number; startedAt?: number }
 
 export type OperationStage =
   | 'checking'
+  | 'waiting-for-aws-sign-in'
   | 'deploying'
   | 'starting'
   | 'stopping'

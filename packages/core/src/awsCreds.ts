@@ -113,6 +113,7 @@ export class AwsCreds {
   private lastFailMessage: string | undefined
   private inflight: Promise<WarmResult> | null = null
   private pendingLoginUrl: string | undefined
+  private readonly signInObservers = new Set<() => void>()
   private signInRequiredMessage: string | undefined
 
   constructor(opts: AwsCredsOptions = {}) {
@@ -164,13 +165,16 @@ export class AwsCreds {
   /** Make the AWS credential good before devspace runs. Single-flight: every
    *  concurrent caller awaits the same mint, so at most ONE refresh runs and
    *  at most ONE sign-in URL is ever pending. */
-  warm(): Promise<WarmResult> {
-    if (this.inflight) return this.inflight
-    const p = this.doWarm().finally(() => {
-      this.inflight = null
-    })
-    this.inflight = p
-    return p
+  warm(onSignInPending?: () => void): Promise<WarmResult> {
+    if (!this.inflight) {
+      this.inflight = this.doWarm().finally(() => {
+        this.inflight = null
+      })
+    }
+    if (!onSignInPending) return this.inflight
+    if (this.pendingLoginUrl) onSignInPending()
+    else this.signInObservers.add(onSignInPending)
+    return this.inflight.finally(() => this.signInObservers.delete(onSignInPending))
   }
 
   /** The credential_process payload for `/aws/credential` (and thus the
@@ -321,6 +325,7 @@ export class AwsCreds {
         state,
       })}`
       this.pendingLoginUrl = url
+      for (const observe of this.signInObservers) observe()
       const tokens = await tokenGrant(this.fetchFn, ep.token, {
         grant_type: 'authorization_code',
         client_id: cfg.clientId,
