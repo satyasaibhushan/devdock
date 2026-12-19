@@ -2,7 +2,7 @@
 // A replica is a git worktree of the parent repo with generated devspace
 // configs (renamed workloads, own URL path, pinned image tag) so it deploys
 // beside the parent in the same namespace without touching tracked files.
-import { readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { isMap, isScalar, parseDocument } from 'yaml'
 
@@ -16,6 +16,8 @@ export function replicaCheckoutPath(parentPath: string, replicaId: string): stri
 
 /** Populate the new checkout's env without replacing a branch-provided file. */
 export function copyReplicaEnv(parentPath: string, replicaPath: string): void {
+  const target = join(replicaPath, '.env')
+  if (existsSync(target)) return
   let env: Buffer
   try {
     env = readFileSync(join(parentPath, '.env'))
@@ -24,7 +26,7 @@ export function copyReplicaEnv(parentPath: string, replicaPath: string): void {
     throw error
   }
   try {
-    writeFileSync(join(replicaPath, '.env'), env, { flag: 'wx', mode: 0o600 })
+    writeFileSync(target, env, { flag: 'wx', mode: 0o600 })
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
   }
@@ -121,7 +123,10 @@ export function generateReplicaConfig(
  *  its dev selector matches, so a selector resolving to the parent's labels
  *  attaches to the parent's dev pod and two bidirectional syncs fight over one
  *  /app. Fails closed: anything not provably replica-owned is a problem. */
-export function replicaIsolationProblems(effectiveYaml: string, replicaId: string): string[] {
+export function inspectReplicaConfig(
+  effectiveYaml: string,
+  replicaId: string,
+): { problems: string[]; releases: string[] } {
   // Login shells may print noise before the config; it starts at `version:`.
   const start = effectiveYaml.search(/^version:/m)
   let config: unknown
@@ -130,13 +135,16 @@ export function replicaIsolationProblems(effectiveYaml: string, replicaId: strin
   } catch {
     config = undefined
   }
-  if (!isRecord(config)) return ['effective DevSpace config could not be read']
+  if (!isRecord(config)) {
+    return { problems: ['effective DevSpace config could not be read'], releases: [] }
+  }
 
   const ownsLabel = (value: unknown) =>
     typeof value === 'string' && (value === replicaId || value.startsWith(`${replicaId}-`))
   // Image refs embed the name inside a tag (`repo:<ns>-<replicaId>-api`).
   const ownedImage = new RegExp(`(^|[^A-Za-z0-9])${escapeRegExp(replicaId)}($|-)`)
   const problems: string[] = []
+  const releases: string[] = []
   for (const [name, target] of Object.entries(isRecord(config.dev) ? config.dev : {})) {
     if (!isRecord(target)) continue
     const labels = isRecord(target.labelSelector) ? target.labelSelector : undefined
@@ -162,11 +170,10 @@ export function replicaIsolationProblems(effectiveYaml: string, replicaId: strin
     if (!isRecord(deployment) || !isRecord(deployment.helm)) continue
     // DevSpace defaults the release name to the deployment key.
     const release = deployment.helm.releaseName ?? name
-    if (!ownsLabel(release)) {
-      problems.push(`deployments.${name} helm release ${String(release)} is not the replica's`)
-    }
+    if (typeof release === 'string' && ownsLabel(release)) releases.push(release)
+    else problems.push(`deployments.${name} helm release ${String(release)} is not the replica's`)
   }
-  return problems
+  return { problems, releases }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

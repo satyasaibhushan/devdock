@@ -2173,6 +2173,43 @@ describe('Service replicas', () => {
     expect(svc.listRepos().some((r) => r.id === 'parent-r1')).toBe(false)
   })
 
+  it('uninstalls only recorded replica releases when another checkout cannot load its env', async () => {
+    const base = cannedRunner('{"items":[]}', false)
+    const runner = vi.fn(async (cmd: string, args: string[]): Promise<RunResult> => {
+      if (cmd === 'tmux' && args[0] === 'list-panes') {
+        return { code: 0, stdout: 'devdock-unrelated 0\n', stderr: '' }
+      }
+      if (cmd === loginShell && args[1]?.includes('devspace print')) {
+        if (args[1].includes('unrelated')) {
+          return { code: 1, stdout: '', stderr: 'missing .env' }
+        }
+        return {
+          code: 0,
+          stdout:
+            'version: v2beta1\ndeployments:\n  api:\n    helm:\n      releaseName: svc-a-r1-http\n',
+          stderr: '',
+        }
+      }
+      return base(cmd, args)
+    })
+    const unrelated = join(root, 'unrelated')
+    mkdirSync(unrelated)
+    writeFileSync(join(unrelated, 'devspace.yaml'), 'name: unrelated\nnamespace: ns\n')
+    const { svc } = newService(runner)
+    const rec = await svc.createReplica('svc-a', 'feature-x')
+    expect(rec.releases).toEqual(['svc-a-r1-http'])
+
+    await svc.deleteReplica(rec.id)
+    const uninstalls = runner.mock.calls
+      .filter(([cmd, args]) => cmd === 'helm' && args[0] === 'uninstall')
+      .map(([, args]) => args)
+    expect(uninstalls).toEqual([['uninstall', 'svc-a-r1-http', '-n', 'ns']])
+    expect(runner.mock.calls.some(([, args]) => args[1]?.match(/unrelated.*devspace print/))).toBe(
+      false,
+    )
+    expect(svc.listReplicas()).toEqual([])
+  })
+
   it('stop uninstalls a non-api release the purge pipeline left behind, never the api one', async () => {
     makeParent()
     const released = new Set(['parent-api', 'parent-worker'])

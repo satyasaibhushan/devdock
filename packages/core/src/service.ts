@@ -23,10 +23,10 @@ import {
   copyReplicaEnv,
   generateReplicaConfig,
   ingressPathOf,
+  inspectReplicaConfig,
   nextReplicaId,
   replicaCheckoutPath,
   replicaIngressHostPrefix,
-  replicaIsolationProblems,
 } from './replicas.js'
 import { SandboxController, type SandboxControllerStatus } from './sandboxController.js'
 import { sandboxWorkloadName } from './sandboxRouting.js'
@@ -1617,15 +1617,10 @@ export class Service {
       if (opts.ownImage) record.ownImage = true
       const repo = this.materializeReplica(record)
       if (!repo) throw new Error('generated replica configs failed to parse')
-      await this.assertReplicaIsolated(repo, id)
-      // Every helm release the deploy can create, remembered for uninstall on
-      // delete (uninstall is best-effort, so a superset is harmless).
-      record.releases = [
-        ...new Set([
-          ...workloadTypes(repo).map((t) => scopeRepo(repo, t).name),
-          ...startupPodTypes(repo).map((t) => `${id}-${t}`),
-        ]),
-      ]
+      const releases = await this.replicaReleaseNames(repo, id)
+      // Remember the verified release names so teardown needs no DevSpace
+      // config resolution, even when local env files or worktrees are gone.
+      record.releases = releases
       this.store.addReplica(record) // persisted before start — restart-safe
       this.repos.set(id, repo)
       const type = resolveWorkload(repo)
@@ -1658,19 +1653,32 @@ export class Service {
    *  checks what DevSpace itself resolves (imports, profiles, vars), so a
    *  config shape generation misses fails here instead of syncing over the
    *  parent's checkout. */
-  private async assertReplicaIsolated(repo: Repo, id: string): Promise<void> {
+  private async replicaReleaseNames(repo: Repo, id: string): Promise<string[]> {
+    const releases = new Set<string>()
     for (const type of workloadTypes(repo)) {
       const scoped = scopeRepo(repo, type)
       const printed = await this.supervisor.print(scoped)
-      const problems =
-        printed.code === 0
-          ? replicaIsolationProblems(printed.stdout, id)
-          : [`devspace print failed: ${printed.stderr.trim() || `exit ${printed.code}`}`]
-      if (!problems.length) continue
-      throw new Error(
-        `Refusing replica ${id}: cannot prove ${scoped.name} only targets its own workloads (${problems.join('; ')}). Make the parent's DevSpace selectors and release names derive from \${DEVSPACE_NAME} or \${WORKLOAD_NAME}.`,
-      )
+      if (printed.code !== 0) {
+        throw new Error(
+          `Refusing replica ${id}: devspace print failed: ${printed.stderr.trim() || `exit ${printed.code}`}`,
+        )
+      }
+      const inspected = inspectReplicaConfig(printed.stdout, id)
+      if (inspected.problems.length) {
+        throw new Error(
+          `Refusing replica ${id}: cannot prove ${scoped.name} only targets its own workloads (${inspected.problems.join('; ')}). Make the parent's DevSpace selectors and release names derive from \${DEVSPACE_NAME} or \${WORKLOAD_NAME}.`,
+        )
+      }
+      for (const release of inspected.releases) releases.add(release)
     }
+    return releases.size
+      ? [...releases]
+      : [
+          ...new Set([
+            ...workloadTypes(repo).map((type) => scopeRepo(repo, type).name),
+            ...startupPodTypes(repo).map((type) => `${id}-${type}`),
+          ]),
+        ]
   }
 
   /** Delete a replica: stop its workloads, remove its alias ingress and its
@@ -1714,7 +1722,9 @@ export class Service {
       // purge leaves the chart's stopped-state release behind (ExternalName
       // service + base ingress routing to uat); a deleted replica must not.
       // Older records lack `releases`; their config dirs carry the names.
-      const releases = rec.releases ?? rec.configPaths.map((cfg) => basename(dirname(cfg)))
+      const releases =
+        rec.releases ??
+        rec.configPaths.map((cfg) => (dirname(cfg) === rec.path ? id : basename(dirname(cfg))))
       for (const release of releases) {
         await this.kubectl('helm', ['uninstall', release, '-n', rec.namespace]).catch(
           () => undefined,
