@@ -48,6 +48,8 @@ export interface ReplicaRecord {
   /** The replica builds its own image from its branch (deploy-then-dev)
    *  instead of reusing the parent's. */
   ownImage?: boolean
+  /** Durable receipt for the initial build and dev session. */
+  operationId?: string
   /** Whether the URL alias Ingress has been applied (retried each pass until
    *  it sticks). */
   ingressApplied?: boolean

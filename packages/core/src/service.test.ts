@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -1816,9 +1817,13 @@ describe('Service replicas', () => {
     makeParent()
     const { svc, runner } = newService()
     svc.setStartupCommand('parent', 'python main.py', 'api')
+    writeFileSync(join(parentPath(), '.env'), 'EXAMPLE=parent\n')
 
     const rec = await svc.createReplica('parent', 'feature-x')
     expect(rec.id).toBe('parent-r1')
+    const env = join(rec.path, '.env')
+    expect(readFileSync(env, 'utf8')).toBe('EXAMPLE=parent\n')
+    expect(statSync(env).mode & 0o777).toBe(0o600)
     expect(runner).toHaveBeenCalledWith('git', [
       '-C',
       parentPath(),
@@ -2020,26 +2025,63 @@ describe('Service replicas', () => {
     expect(svc.list().some((s) => s.repo.id === 'svc-a-r1')).toBe(false)
   })
 
-  it('ownImage pins a replica-owned tag and deploys (building) before dev', async () => {
+  it('keeps the branch-provided env when creating a replica', async () => {
     makeParent()
-    const { svc, runner } = newService()
+    writeFileSync(join(parentPath(), '.env'), 'EXAMPLE=parent\n')
+    const base = cannedRunner('{"items":[]}', false)
+    const runner = vi.fn(async (cmd: string, args: string[]) => {
+      if (cmd === 'git' && args.includes('add')) {
+        const wt = replicaPath('parent-r1')
+        mkdirSync(wt, { recursive: true })
+        writeFileSync(join(wt, '.env'), 'EXAMPLE=branch\n')
+      }
+      return base(cmd, args)
+    })
+    const { svc } = newService(runner)
+    const rec = await svc.createReplica('parent', 'feature-x')
+    expect(readFileSync(join(rec.path, '.env'), 'utf8')).toBe('EXAMPLE=branch\n')
+  })
+
+  it('registers the own-image build before returning and reports failure through wait', async () => {
+    makeParent()
+    let finishBuild = (_: RunResult) => {}
+    const build = new Promise<RunResult>((resolve) => {
+      finishBuild = resolve
+    })
+    const base = cannedRunner('{"items":[]}', false)
+    const runner = vi.fn(async (cmd: string, args: string[]) => {
+      if (cmd === loginShell && args[1]?.includes('devspace deploy')) return build
+      return base(cmd, args)
+    })
+    const { svc } = newService(runner)
     const rec = await svc.createReplica('parent', 'feature-x', { ownImage: true })
     expect(rec.ownImage).toBe(true)
+    const operation = svc.listOperations(rec.id)[0]
+    expect(rec.operationId).toBe(operation?.id)
+    expect(operation).toMatchObject({ state: 'active', action: 'build_start', workload: 'api' })
+    expect(new StateStore(stateFile).getReplica(rec.id)?.operationId).toBe(operation?.id)
     const generated = parseYaml(
       readFileSync(
         join(replicaPath('parent-r1'), '.devspace', 'parent-r1-api', 'devspace.yaml'),
         'utf8',
       ),
     )
-    // The guidelines' default tag with the namespace frozen: WORKLOAD_NAME
-    // flows from the renamed project, so it never collides with the parent's.
     expect(generated.vars.IMAGE_TAG).toBe('ns-${WORKLOAD_NAME}')
-
-    await new Promise((r) => setTimeout(r, 30)) // let the background kickoff run
-    const shellCmds = runner.mock.calls
-      .filter((c) => c[0] === loginShell)
-      .map((c) => (c[1] as string[])[1] ?? '')
-    expect(shellCmds.some((c) => c.includes('devspace deploy'))).toBe(true)
+    const wait = svc.wait(rec.id, {
+      operationId: rec.operationId,
+      status: 'running_managed',
+      timeoutMs: 2_000,
+      pollMs: 5,
+    })
+    await vi.waitFor(() => {
+      expect(svc.listOperations(rec.id)[0]?.stage).toBe('deploying')
+    })
+    finishBuild({ code: 1, stdout: '', stderr: 'image build failed' })
+    await expect(wait).resolves.toMatchObject({
+      reason: 'operation_failed',
+      operationId: rec.operationId,
+      error: 'image build failed',
+    })
   })
 
   it('re-materializes replicas from the store after a daemon restart', async () => {

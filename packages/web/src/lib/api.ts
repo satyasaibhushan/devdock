@@ -469,6 +469,7 @@ export interface ReplicaRecord {
   namespace?: string
   ingressApplied?: boolean
   ownImage?: boolean
+  operationId?: string
 }
 
 export async function fetchBranches(

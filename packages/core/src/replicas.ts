@@ -2,6 +2,7 @@
 // A replica is a git worktree of the parent repo with generated devspace
 // configs (renamed workloads, own URL path, pinned image tag) so it deploys
 // beside the parent in the same namespace without touching tracked files.
+import { readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { isMap, isScalar, parseDocument } from 'yaml'
 
@@ -11,6 +12,22 @@ import { isMap, isScalar, parseDocument } from 'yaml'
  * paths to neighboring repositories such as `../ui-support`. */
 export function replicaCheckoutPath(parentPath: string, replicaId: string): string {
   return join(dirname(parentPath), `.devdock-${replicaId}`)
+}
+
+/** Populate the new checkout's env without replacing a branch-provided file. */
+export function copyReplicaEnv(parentPath: string, replicaPath: string): void {
+  let env: Buffer
+  try {
+    env = readFileSync(join(parentPath, '.env'))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+    throw error
+  }
+  try {
+    writeFileSync(join(replicaPath, '.env'), env, { flag: 'wx', mode: 0o600 })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+  }
 }
 
 /** Smallest free `<parentId>-rN`. `isTaken` must answer for every claimant —

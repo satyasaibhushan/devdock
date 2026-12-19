@@ -404,7 +404,8 @@ export function allTools(client: DaemonClient): ToolDef[] {
           a.requestId as string | undefined,
         )
         const how = r.ownImage ? 'building its own image, then deploying' : 'deploying'
-        return `created ${r.id} from ${r.branch} — ${how} in the background; poll devdock_wait ${r.id}`
+        const receipt = r.operationId ? ` with operationId=${r.operationId}` : ''
+        return `created ${r.id} from ${r.branch} — ${how} in the background; poll devdock_wait ${r.id}${receipt}`
       },
     },
     {

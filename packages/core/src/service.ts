@@ -20,6 +20,7 @@ import { type ClusterCache, Reconciler, newClusterCache } from './reconciler.js'
 import { duplicateRepoWarning, parseDevspaceConfig, scanRepos, sessionName } from './registry.js'
 import {
   aliasIngressManifest,
+  copyReplicaEnv,
   generateReplicaConfig,
   ingressPathOf,
   nextReplicaId,
@@ -570,7 +571,18 @@ export class Service {
     }
     if (action === 'verify' && !this.workflowConfig().verification[id])
       throw new Error('Configure a verification URL for this repo first')
-    const record = this.operations.create(id, type ?? '', namespace, action)
+    return this.queueOperation(id, type, key, namespace, action)
+  }
+
+  private queueOperation(
+    id: string,
+    type: string | undefined,
+    key: string,
+    namespace: string,
+    action: WorkflowAction,
+    kind?: string,
+  ): Operation {
+    const record = this.operations.create(id, type ?? '', namespace, action, kind)
     this.lifecycleOperations.set(key, record.id)
     // Pin all later steps, including recovery, to the namespace this request selected.
     this.store.setSessionNamespace(key, namespace)
@@ -602,6 +614,7 @@ export class Service {
     const workload = op.workload || undefined
     if (!resume) {
       const checks = await this.prerequisites(op.repo, op.action, workload)
+      if (this.stopped || this.operations.get(op.id).state !== 'active') return
       this.operations.update(op.id, { checks }, 'Machine prerequisites checked')
       if (checks.some((c) => c.status !== 'passed')) throw new Error('Prerequisites did not pass')
       if (this.stopped || this.operations.get(op.id).state !== 'active') return
@@ -616,7 +629,11 @@ export class Service {
           throw new Error('Workload is not ready for verification')
       }
       if (action !== 'verify') {
-        const result = await this.lifecycle(op.repo, action, workload, op.id)
+        // A replica reusing the parent image deploys through the dev pipeline.
+        const result =
+          op.kind === 'replica_create' && action === 'start'
+            ? await this.start(op.repo, workload)
+            : await this.lifecycle(op.repo, action, workload, op.id)
         if (result.code !== 0) throw new Error(result.stderr || `Operation exited ${result.code}`)
       }
     }
@@ -897,6 +914,8 @@ export class Service {
       }
     }
     const status = selected?.status ?? state.status
+    if (operationId && this.operations.get(operationId).state !== 'active')
+      return { code: 1, stdout: '', stderr: 'Operation interrupted' }
     try {
       lifecyclePlan(status, action)
     } catch (error) {
@@ -914,6 +933,8 @@ export class Service {
 
     const built = await this.build(id, workload)
     if (built.code !== 0) return built
+    if (operationId && this.operations.get(operationId).state !== 'active')
+      return { code: 1, stdout: '', stderr: 'Operation interrupted' }
     return this.start(id, workload)
   }
 
@@ -1034,18 +1055,23 @@ export class Service {
   }
 
   async build(id: string, workload?: string): Promise<RunResult> {
-    const { repo, key } = this.scoped(id, workload)
+    const { repo, key, type } = this.scoped(id, workload)
+    const generation = this.sessionGenerations.get(key) ?? 0
+    const cancelled = () => generation !== (this.sessionGenerations.get(key) ?? 0)
+    const cancellation = { code: 1, stdout: '', stderr: 'Build cancelled' }
     const warning = environmentWarning(repo)
     if (warning) this.hubFor(key).push(`! ${warning}`)
     const checks = await this.prerequisites(id, 'build', workload)
     if (checks.some((c) => c.status !== 'passed'))
       return { code: 2, stdout: '', stderr: 'Machine prerequisites did not pass' }
-    this.operationStage(id, workload, 'deploying')
     const denied = (await this.ensureAuth(key)) ?? (await this.ensureAwsCreds(key))
     if (denied) return denied
+    if (cancelled()) return cancellation
     await this.claimOwnership(repo)
+    if (cancelled()) return cancellation
+    this.operationStage(id, workload, 'deploying')
     this.recordLifecycle(id, workload)
-    const op = this.operations.active(id, this.scoped(id, workload).type ?? '')
+    const op = this.operations.active(id, type ?? '')
     const r = await this.narrate(key, verbLabel(repo, 'deploy'), (onLine) =>
       this.supervisor.build(repo, (line) => {
         if (op) this.operations.observeLine(op.id, line)
@@ -1560,6 +1586,7 @@ export class Service {
         configPaths.push(configPath)
       }
       assertParentConfigsUnchanged()
+      copyReplicaEnv(parent.root ?? parent.path, wt)
       this.store.copyStartup(parentId, id) // inherit `python main.py` etc.
       const record: ReplicaRecord = {
         ...(opts.requestId ? { requestId: opts.requestId } : {}),
@@ -1585,17 +1612,19 @@ export class Service {
       ]
       this.store.addReplica(record) // persisted before start — restart-safe
       this.repos.set(id, repo)
-      if (opts.ownImage) {
-        this.hubFor(id).push(
-          `✓ replica ${id} created from ${trimmedBranch} — building image, then deploying`,
-        )
-        void this.build(id)
-          .then((r) => (r.code === 0 ? this.start(id) : undefined))
-          .catch(() => undefined)
-      } else {
-        this.hubFor(id).push(`✓ replica ${id} created from ${trimmedBranch} — deploying`)
-        void this.start(id).catch(() => undefined)
-      }
+      const type = resolveWorkload(repo)
+      const how = opts.ownImage ? 'building image, then deploying' : 'deploying'
+      this.hubFor(id).push(`✓ replica ${id} created from ${trimmedBranch} — ${how}`)
+      const operation = this.queueOperation(
+        id,
+        type,
+        workloadKey(id, type),
+        namespace || 'default',
+        opts.ownImage ? 'build_start' : 'start',
+        'replica_create',
+      )
+      record.operationId = operation.id
+      this.store.updateReplica(id, { operationId: operation.id })
       return record
     } catch (err) {
       await this.runner('git', ['-C', parent.path, 'worktree', 'remove', '--force', wt]).catch(
@@ -1647,6 +1676,11 @@ export class Service {
         const key = workloadKey(id, type)
         this.pausedSessions.add(key)
         this.sessionGenerations.set(key, (this.sessionGenerations.get(key) ?? 0) + 1)
+        const operation = this.operations.active(id, type ?? '')
+        if (operation) {
+          this.operations.update(operation.id, { state: 'interrupted' }, 'Replica deleted')
+          if (operation.stage === 'deploying') await this.operationTasks.get(operation.id)
+        }
       }
       for (const type of workloadTypes(repo)) {
         await this.stop(id, type).catch(() => undefined)

@@ -490,6 +490,7 @@ describe('tool handlers', () => {
       createdAt: 0,
       configPaths: [],
       ownImage,
+      operationId: 'build-123',
     }))
     const t = allTools(fakeClient({ replicaCreate })).find(
       (x) => x.name === 'devdock_replica_create',
@@ -497,6 +498,7 @@ describe('tool handlers', () => {
     const out = await t?.handler({ repo: 'svc-a', branch: 'feature-x', ownImage: true })
     expect(replicaCreate).toHaveBeenCalledWith('svc-a', 'feature-x', true, undefined)
     expect(out).toContain('building its own image')
+    expect(out).toContain('operationId=build-123')
   })
 
   it('replica_list renders id, parent, branch, age, and url', async () => {
