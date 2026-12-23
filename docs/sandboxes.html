@@ -224,7 +224,7 @@
 
   <h2 id="controller">11 · Controller</h2>
   <ul>
-    <li><b>Leadership</b>: ConfigMap <code>devdock-controller</code> in the personal namespace, <code>{holder, renewedAt}</code>, renewed every 30s via resourceVersion CAS; another instance takes over after 90s of silence. Default holder: vmockbox (inside the network, no VPN). The Mac takes over when it is down.</li>
+    <li><b>Leadership</b>: ConfigMap <code>devdock-controller</code> in the personal namespace, <code>{holder, renewedAt}</code>, renewed every 30s via resourceVersion CAS; another instance takes over after 90s of silence.</li>
     <li><b>Idle sleep</b>: awake sandbox with no use for 30 min goes to sleep, checked every 30s tick.</li>
     <li><b>Expiry</b>: hourly sweep per §7.</li>
     <li>The controller never builds. Builds run only on an explicit create, build, snapshot or rebuild.</li>
