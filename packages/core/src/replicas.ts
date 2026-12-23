@@ -66,12 +66,27 @@ export function generateReplicaConfig(
     imageTag?: string
     cacheSeed?: string
     preserveIngressPath?: boolean
+    useGuidelinesEnv?: boolean
   },
 ): string {
   const doc = parseDocument(parentYaml)
   const parentName = doc.get('name')
   const replicaName = opts.workloadType ? `${opts.replicaId}-${opts.workloadType}` : opts.replicaId
   doc.setIn(['name'], replicaName)
+  if (typeof parentName === 'string') {
+    const path = ['vars', 'ENVS_S3_KEY']
+    const key = doc.getIn(path)
+    const setting = isMap(key) && key.has('value') ? 'value' : 'default'
+    const defaultKey = isMap(key) ? key.get(setting) : key
+    if (typeof defaultKey === 'string') {
+      doc.setIn(
+        isMap(key) ? [...path, setting] : path,
+        defaultKey.replaceAll('${DEVSPACE_NAME}', parentName),
+      )
+    } else if (key === undefined && opts.useGuidelinesEnv) {
+      doc.setIn(path, `\${TEAM_NAME}/uat-us/${parentName}/.env`)
+    }
+  }
   if (opts.preserveIngressPath) {
     // The shared service chart also sets VMOCK_OPS_APP_NAME from this path.
     // Freeze the checkout's project name inside the path, leaving other vars

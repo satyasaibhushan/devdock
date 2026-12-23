@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import {
   appendFileSync,
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -14,7 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { parse as parseYaml } from 'yaml'
 import type { AuthManager } from './auth.js'
 import type { AwsCreds } from './awsCreds.js'
-import { type RunResult, loginShell } from './exec.js'
+import { type RunResult, loginShell, run } from './exec.js'
 import type { SpawnFn } from './logTailer.js'
 import { Operations } from './operations.js'
 import { PtyBroker } from './ptyBroker.js'
@@ -82,6 +83,198 @@ function fakeStreamSpawner() {
 }
 
 describe('Service', () => {
+  it.each([
+    {
+      label: 'a live worktree sharing its Helm release',
+      peerName: 'svc-a',
+      namespace: 'ns',
+      release: 'shared-api',
+      live: true,
+      keep: true,
+    },
+    {
+      label: 'a claimed deployment',
+      peerName: 'different-project',
+      namespace: 'ns',
+      release: 'shared-api',
+      claimed: true,
+      keep: true,
+    },
+    {
+      label: 'a live unrelated release',
+      peerName: 'different-project',
+      namespace: 'ns',
+      release: 'other-api',
+      live: true,
+      keep: false,
+    },
+    {
+      label: 'the same release in another namespace',
+      peerName: 'svc-a',
+      namespace: 'other',
+      release: 'shared-api',
+      live: true,
+      keep: false,
+    },
+    {
+      label: 'an inactive worktree',
+      peerName: 'svc-a',
+      namespace: 'ns',
+      release: 'shared-api',
+      keep: false,
+    },
+  ])(
+    'stopping entry A leaves entry B untouched beside $label',
+    async ({ peerName, namespace, release, live, claimed, keep }) => {
+      const config = (name: string, ns: string, releaseName: string) =>
+        `name: ${name}\nnamespace: ${ns}\nvars:\n  WORKLOAD_TYPE: api\ndeployments:\n  api:\n    helm:\n      releaseName: ${releaseName}\n`
+      writeFileSync(join(root, 'svc-a', 'devspace.yaml'), config('svc-a', 'ns', 'shared-api'))
+      mkdirSync(join(root, 'worktree'))
+      writeFileSync(join(root, 'worktree', 'devspace.yaml'), config(peerName, namespace, release))
+
+      const base = cannedRunner('{"items":[]}', false)
+      let localSession = true
+      const owner = 'aaaaaaaa-1111-4111-8111-111111111111'
+      const claim = `devdock-owner-${createHash('sha256').update(peerName).digest('hex').slice(0, 32)}`
+      const runner = vi.fn(async (cmd: string, args: string[]) => {
+        if (cmd === 'tmux' && args[0] === 'list-panes')
+          return {
+            code: 0,
+            stdout:
+              (localSession ? 'devdock-svc-a 0\n' : '') + (live ? 'devdock-worktree 0\n' : ''),
+            stderr: '',
+          }
+        if (cmd === 'tmux' && args[0] === 'kill-session' && args[2] === '=devdock-svc-a')
+          localSession = false
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'configmaps')
+          return { code: 0, stdout: claimed ? `${claim}\t${peerName}\t${owner}\n` : '', stderr: '' }
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'configmap')
+          return { code: 0, stdout: '', stderr: '' }
+        return base(cmd, args)
+      })
+      const svc = new Service(
+        {
+          roots: [root],
+          stateFile,
+          instanceId: claimed ? 'bbbbbbbb-2222-4222-8222-222222222222' : undefined,
+        },
+        { runner, streamSpawner: fakeStreamSpawner().spawner },
+      )
+      svc.rescan()
+
+      expect((await svc.stop('svc-a')).code).toBe(0)
+      expect(localSession).toBe(false)
+      expect(
+        runner.mock.calls.some(
+          ([cmd, args]) => cmd === loginShell && args[1]?.includes('devspace purge'),
+        ),
+      ).toBe(!keep)
+      expect(
+        svc.logs('svc-a').some((line) => line.includes('shared-api') && line.includes('worktree')),
+      ).toBe(keep)
+      expect(runner).not.toHaveBeenCalledWith('tmux', ['kill-session', '-t', '=devdock-worktree'])
+      if (keep) {
+        expect(runner).not.toHaveBeenCalledWith('helm', expect.arrayContaining(['uninstall']))
+        expect(runner).not.toHaveBeenCalledWith(
+          'kubectl',
+          expect.arrayContaining(['delete', 'deployment']),
+        )
+      }
+    },
+  )
+
+  it.each(['start', 'build_start'] as const)(
+    'repairs an API Service after %s and heals subsequent drift',
+    async (action) => {
+      writeFileSync(
+        join(root, 'svc-a', 'devspace.yaml'),
+        'name: svc-a\nnamespace: ns\nvars:\n  WORKLOAD_TYPE: api\ndeployments:\n  api:\n    helm:\n      releaseName: shared-api\n',
+      )
+      const ready = cannedRunner(
+        JSON.stringify({
+          items: [
+            {
+              metadata: { name: 'svc-a-devspace-abc-123' },
+              status: { phase: 'Running', containerStatuses: [{ name: 'api', ready: true }] },
+            },
+          ],
+        }),
+        true,
+      )
+      const stopped = cannedRunner('{"items":[]}', false)
+      let session = false
+      let external = true
+      let desiredType = 'ClusterIP'
+      let customPorts = action === 'build_start'
+      const patchCalls: object[][] = []
+      const runner = vi.fn(async (cmd: string, args: string[]) => {
+        if (cmd === 'tmux' && args[0] === 'new-session') session = true
+        if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'service') {
+          expect(args.slice(2)).toEqual(['shared-api', '-n', 'ns', '-o', 'json'])
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              metadata: { resourceVersion: '123' },
+              spec: external
+                ? { type: 'ExternalName', externalName: 'shared-api.uat-us.svc.cluster.local' }
+                : { type: 'ClusterIP' },
+            }),
+            stderr: '',
+          }
+        }
+        if (cmd === 'helm' && args[0] === 'get' && args[1] === 'manifest') {
+          expect(args.slice(2)).toEqual(['shared-api', '-n', 'ns'])
+          return {
+            code: 0,
+            stdout: `---\nkind: Deployment\nmetadata: {name: shared-api}\n---\nkind: Service\nmetadata: {name: shared-api}\nspec:\n  type: ${desiredType}\n  selector: {svc: shared-api}\n${customPorts ? '  ports: [{name: http, port: 8080, targetPort: web}]\n' : ''}`,
+            stderr: '',
+          }
+        }
+        if (cmd === 'kubectl' && args[0] === 'patch' && args[1] === 'service') {
+          expect(args.slice(2, -1)).toEqual(['shared-api', '-n', 'ns', '--type=json', '-p'])
+          patchCalls.push(JSON.parse(args.at(-1) ?? ''))
+          external = false
+        }
+        return (session ? ready : stopped)(cmd, args)
+      })
+      const svc = new Service(
+        { roots: [root], stateFile },
+        { runner, streamSpawner: fakeStreamSpawner().spawner },
+      )
+      svc.rescan()
+      await svc.reconcileOne('svc-a')
+      expect(patchCalls).toHaveLength(0)
+      if (action === 'start') expect((await svc.start('svc-a')).code).toBe(0)
+      else expect((await svc.lifecycle('svc-a', action)).code).toBe(0)
+
+      const ports = customPorts
+        ? [{ name: 'http', port: 8080, targetPort: 'web' }]
+        : [{ port: 80, targetPort: 80 }]
+      expect(patchCalls).toEqual([
+        [
+          { op: 'test', path: '/metadata/resourceVersion', value: '123' },
+          { op: 'test', path: '/spec/type', value: 'ExternalName' },
+          { op: 'remove', path: '/spec/externalName' },
+          { op: 'add', path: '/spec/type', value: 'ClusterIP' },
+          { op: 'add', path: '/spec/selector', value: { svc: 'shared-api' } },
+          { op: 'add', path: '/spec/ports', value: ports },
+        ],
+      ])
+      expect(svc.logs('svc-a')).toContain('✓ repaired Service ns/shared-api to ClusterIP')
+      await svc.reconcileOne('svc-a')
+      expect(patchCalls).toHaveLength(1)
+
+      external = true
+      desiredType = 'ExternalName'
+      await svc.reconcileOne('svc-a')
+      expect(patchCalls).toHaveLength(1)
+      desiredType = 'ClusterIP'
+      customPorts = false
+      await svc.reconcileOne('svc-a')
+      expect(patchCalls).toHaveLength(2)
+    },
+  )
+
   it('starts and rescans with duplicates while retaining the registered path across restarts', async () => {
     const known = join(root, 'svc-a')
     const ignored = join(root, 'a', 'svc-a')
@@ -494,6 +687,212 @@ describe('Service', () => {
     nowSpy.mockRestore()
   })
 
+  it('includes the last termination, node memory, and RSS in status and wait', async () => {
+    const pods = JSON.stringify({
+      items: [
+        {
+          metadata: { name: 'svc-a-devspace-1' },
+          spec: { nodeName: 'node-a' },
+          status: {
+            phase: 'Running',
+            containerStatuses: [
+              {
+                name: 'php',
+                ready: false,
+                state: { running: {} },
+                lastState: { terminated: { exitCode: 137, reason: 'OOMKilled' } },
+              },
+            ],
+          },
+        },
+      ],
+    })
+    const base = cannedRunner(pods, true)
+    const runner = vi.fn(async (cmd: string, args: string[]) => {
+      if (cmd === 'kubectl' && args[1] === 'node') return { code: 0, stdout: '16Gi', stderr: '' }
+      if (cmd === 'kubectl' && args[0] === 'exec')
+        return { code: 0, stdout: 'Name:\tphp\nPid:\t3\nVmRSS:\t555 kB\n', stderr: '' }
+      return base(cmd, args)
+    })
+    const svc = new Service(
+      { roots: [root], stateFile },
+      { runner, streamSpawner: fakeStreamSpawner().spawner },
+    )
+    svc.rescan()
+    const diagnostics = {
+      lastTermination: { reason: 'OOMKilled', exitCode: 137 },
+      node: 'node-a',
+      nodeAllocatableMemory: '16Gi',
+      processRss: {
+        pod: 'svc-a-devspace-1',
+        container: 'php',
+        top: [{ pid: 3, name: 'php', rssKiB: 555 }],
+      },
+    }
+    expect((await svc.status('svc-a'))?.workloads[0]?.diagnostics).toMatchObject(diagnostics)
+    expect(await svc.wait('svc-a', { ready: true, timeoutMs: 10, pollMs: 5 })).toMatchObject({
+      reason: 'timeout',
+      diagnostics,
+    })
+  })
+
+  it('reports the current scheduler reason for an empty rollout and still retries the rollout', async () => {
+    const start = 1_800_000_000_000
+    const now = vi.spyOn(Date, 'now').mockReturnValue(start + 10_000)
+    const deployment = 'svc-a-devspace'
+    const base = cannedRunner(
+      '{"items":[]}',
+      true,
+      JSON.stringify({
+        items: [{ metadata: { name: deployment }, spec: { replicas: 1 }, status: {} }],
+      }),
+    )
+    const event = (pod: string, message: string, time: number, reason = 'FailedScheduling') => ({
+      involvedObject: { kind: 'Pod', name: pod },
+      reason,
+      message,
+      lastTimestamp: new Date(time).toISOString(),
+    })
+    let podAppeared = false
+    const runner = vi.fn(async (cmd: string, args: string[]) => {
+      if (cmd === 'tmux' && args[0] === 'list-panes')
+        return { code: 0, stdout: `devdock-svc-a 0 ${start / 1000}\n`, stderr: '' }
+      if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'events') {
+        expect(args).toContain('reason=FailedScheduling')
+        expect(args.slice(-2)).toEqual(['-n', 'ns'])
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            items: [
+              event(`${deployment}-rs-deleted`, 'Insufficient memory', start + 2000),
+              event(`${deployment}-rs-stale`, 'Stale reason', start - 1000),
+              event('other-devspace-rs-other', 'Unrelated reason', start + 9000),
+              event(`${deployment}-rs-image`, 'Image error', start + 8000, 'Failed'),
+              event(`${deployment}-rs-first`, 'Insufficient cpu', start + 1000),
+            ],
+          }),
+          stderr: '',
+        }
+      }
+      if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'pods' && podAppeared) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            items: [
+              { metadata: { name: `${deployment}-rs-pending` }, status: { phase: 'Pending' } },
+            ],
+          }),
+          stderr: '',
+        }
+      }
+      return base(cmd, args)
+    })
+    const svc = new Service({ roots: [root], stateFile }, { runner })
+    const line = '! svc-a-devspace has no pods. FailedScheduling: Insufficient memory'
+    try {
+      svc.rescan()
+      const state = await svc.reconcileOne('svc-a')
+      expect(state.workloads[0]).toMatchObject({
+        status: 'BUILDING',
+        schedulingFailure: 'Insufficient memory',
+      })
+      expect(svc.logs('svc-a')).toContain(line)
+
+      now.mockReturnValue(start + 10_000 + 5 * 60_000)
+      await svc.reconcileOne('svc-a')
+      expect(runner).toHaveBeenCalledWith(
+        'kubectl',
+        ['rollout', 'restart', 'deployment/svc-a-devspace', '-n', 'ns'],
+        { timeoutMs: 15_000 },
+      )
+      expect(svc.logs('svc-a').filter((log) => log === line)).toHaveLength(1)
+      podAppeared = true
+      expect((await svc.reconcileOne('svc-a')).workloads[0]?.schedulingFailure).toBeUndefined()
+    } finally {
+      now.mockRestore()
+      svc.stopLoop()
+    }
+  })
+
+  it.each([
+    { situation: 'empty rollout', readyToPatch: true },
+    { situation: 'terminated session', readyToPatch: true, dead: true },
+    { situation: 'unschedulable pod', pod: true },
+    { situation: 'scaled down intentionally', desired: 0 },
+    { situation: 'paused deployment', paused: true },
+    { situation: 'no session', hasSession: false },
+    { situation: 'failed pod query', podQuery: 'failed' },
+    { situation: 'unreadable pod list', podQuery: 'malformed' },
+    { situation: 'controller reports existing replicas', actual: 1 },
+  ])('reconciles a stalled rollout with $situation', async (scenario) => {
+    const time = Date.now()
+    const now = vi.spyOn(Date, 'now').mockReturnValue(time)
+    const deployments = JSON.stringify({
+      items: [
+        {
+          metadata: { name: 'svc-a-devspace' },
+          spec: { replicas: scenario.desired ?? 1, paused: scenario.paused },
+          status: { replicas: scenario.actual ?? 0 },
+        },
+      ],
+    })
+    const pending = JSON.stringify({
+      items: [{ metadata: { name: 'svc-a-devspace-1' }, status: { phase: 'Pending' } }],
+    })
+    const original = cannedRunner(
+      scenario.pod ? pending : '{"items":[]}',
+      scenario.hasSession ?? true,
+      deployments,
+    )
+    let pendingPod = false
+    const runner = vi.fn(async (cmd: string, args: string[]) => {
+      if (cmd === 'tmux' && args[0] === 'list-panes' && scenario.dead)
+        return { code: 0, stdout: 'devdock-svc-a 1', stderr: '' }
+      if (cmd === 'kubectl' && args[0] === 'get' && args[1] === 'pods') {
+        if (pendingPod) return { code: 0, stdout: pending, stderr: '' }
+        if (scenario.podQuery === 'failed') return { code: 1, stdout: '', stderr: '' }
+        if (scenario.podQuery === 'malformed') return { code: 0, stdout: 'invalid', stderr: '' }
+      }
+      return original(cmd, args)
+    })
+    const svc = new Service({ roots: [root], stateFile }, { runner })
+    const attempts = () =>
+      runner.mock.calls.filter(([cmd, args]) => cmd === 'kubectl' && args[0] === 'rollout')
+    try {
+      svc.rescan()
+      await svc.reconcileAll()
+      now.mockReturnValue(time + 4 * 60_000)
+      await svc.reconcileAll()
+      expect(attempts()).toHaveLength(0)
+      if (scenario.readyToPatch && !scenario.dead) {
+        // The Pending pod interrupts the empty-rollout timer.
+        pendingPod = true
+        await svc.reconcileAll()
+        pendingPod = false
+        now.mockReturnValue(time + 5 * 60_000)
+        await svc.reconcileAll()
+        expect(attempts()).toHaveLength(0)
+      }
+      now.mockReturnValue(time + 10 * 60_000)
+      await svc.reconcileAll()
+      now.mockReturnValue(time + 20 * 60_000)
+      await svc.reconcileAll()
+      expect(attempts()).toHaveLength(scenario.readyToPatch ? 1 : 0)
+      if (scenario.readyToPatch) {
+        expect(attempts()[0].slice(0, 2)).toEqual([
+          'kubectl',
+          ['rollout', 'restart', 'deployment/svc-a-devspace', '-n', 'ns'],
+        ])
+        expect(svc.logs('svc-a')).toContain(
+          '! restarting rollout for svc-a-devspace: desired replicas but no pods for five minutes',
+        )
+      }
+    } finally {
+      now.mockRestore()
+      svc.stopLoop()
+    }
+  })
+
   it('a transient kubectl failure never retires the session or drops the status', async () => {
     const podsJson = JSON.stringify({
       items: [
@@ -689,6 +1088,43 @@ describe('Service', () => {
     expect(state?.status).toBe('STOPPED')
     expect(svc.listRepos().map((r) => r.id)).toEqual(['svc-a', 'svc-b'])
     expect(await svc.lookup('nope')).toBeUndefined()
+  })
+
+  it('discovers a new checkout when validating a sandbox member', async () => {
+    const svc = new Service(
+      { roots: [root], stateFile },
+      { runner: cannedRunner('{"items":[]}', false) },
+    )
+    svc.rescan()
+    mkdirSync(join(root, 'svc-new'))
+    writeFileSync(join(root, 'svc-new', 'devspace.yaml'), 'name: svc-new\n')
+    await expect(
+      svc.createSandbox({
+        key: 'new-sandbox',
+        actor: 'test',
+        members: [
+          { repo: 'svc-new', workload: 'api' },
+          { repo: 'missing', workload: 'api' },
+        ],
+      }),
+    ).rejects.toThrow('unknown repo: missing')
+  })
+
+  it('discovers every new checkout on the next repo list', async () => {
+    const svc = new Service(
+      { roots: [root], stateFile },
+      { runner: cannedRunner('{"items":[]}', false) },
+    )
+    svc.rescan()
+    for (const name of ['svc-b', 'svc-c']) {
+      mkdirSync(join(root, name))
+      writeFileSync(join(root, name, 'devspace.yaml'), `name: ${name}\n`)
+    }
+    expect((await svc.listWithOwnership()).map((state) => state.repo.id)).toEqual([
+      'svc-a',
+      'svc-b',
+      'svc-c',
+    ])
   })
 
   it('throttles the filesystem scan unknown repo ids trigger', async () => {
@@ -1006,7 +1442,10 @@ describe('Service', () => {
     before.rescan()
     before.setStartupCommand('svc-a', 'pnpm run dev')
     await before.start('svc-a')
-    writeFileSync(join(root, 'logs', 'svc-a.dev.log'), 'term  Opening shell to svc-a\n') // shell is open
+    writeFileSync(
+      join(root, 'logs', 'svc-a.dev.log'),
+      'term  Opening shell to svc-a\ndevspace ./app # \n',
+    ) // shell is open
 
     // …the daemon restarts inside the deploy window (fresh Service, same store),
     // and the pod only becomes ready on the new process's watch.
@@ -1033,7 +1472,7 @@ describe('Service', () => {
         'send-keys',
         '-t',
         '=devdock-svc-a:',
-        'pnpm run dev',
+        expect.stringContaining('then pnpm run dev; fi'),
         'Enter',
       ])
 
@@ -1074,17 +1513,23 @@ describe('Service', () => {
         }
         return base(cmd, args)
       })
-      const svc = new Service(
-        { roots: [root], stateFile },
-        {
-          runner,
-          streamSpawner: fakeStreamSpawner().spawner,
-        },
-      )
+      const createService = () =>
+        new Service(
+          { roots: [root], stateFile },
+          {
+            runner,
+            streamSpawner: fakeStreamSpawner().spawner,
+          },
+        )
+      const svc = createService()
       svc.rescan()
       svc.setStartupCommand('svc-a', 'python main.py')
       mkdirSync(join(root, 'logs'), { recursive: true })
-      writeFileSync(join(root, 'logs', 'svc-a.dev.log'), 'term  Opening shell to svc-a\n') // shell is open
+      const devLog = join(root, 'logs', 'svc-a.dev.log')
+      const banner = (pod: string) =>
+        `term  Opening shell to app:${pod} (pod:container)\ndevspace ./app # \n`
+      const original = banner(name)
+      writeFileSync(devLog, original)
       vi.useFakeTimers()
       try {
         await svc.reconcileAll()
@@ -1097,10 +1542,24 @@ describe('Service', () => {
         await vi.advanceTimersByTimeAsync(3000)
         expect(runner).not.toHaveBeenCalledWith('tmux', expect.arrayContaining(['send-keys']))
         ready = true
-        await svc.reconcileAll()
+        // Reconciliation after a daemon restart must still remember the previous pod.
+        svc.stopLoop()
+        const resumed = createService()
+        resumed.rescan()
+        await resumed.reconcileAll()
+        await vi.advanceTimersByTimeAsync(31_000)
+        expect(runner).not.toHaveBeenCalledWith('tmux', expect.arrayContaining(['send-keys']))
+        writeFileSync(devLog, original + banner('another-workload'))
+        await resumed.reconcileAll()
         await vi.advanceTimersByTimeAsync(3000)
-        await svc.reconcileAll()
+        expect(runner).not.toHaveBeenCalledWith('tmux', expect.arrayContaining(['send-keys']))
+        writeFileSync(devLog, original + banner('another-workload') + banner(name))
+        await resumed.reconcileAll()
+        await resumed.reconcileAll()
         await vi.advanceTimersByTimeAsync(3000)
+        await resumed.reconcileAll()
+        await vi.advanceTimersByTimeAsync(3000)
+        resumed.stopLoop()
         expect(
           runner.mock.calls.filter(([cmd, args]) => cmd === 'tmux' && args[0] === 'send-keys'),
         ).toHaveLength(1)
@@ -1140,7 +1599,7 @@ describe('Service', () => {
       expect(runner).not.toHaveBeenCalledWith('tmux', expect.arrayContaining(['send-keys']))
       writeFileSync(
         join(root, 'logs', 'svc-a.dev.log'),
-        'term  Opening shell to svc-a:app (pod:container)\n',
+        'term  Opening shell to svc-a:app (pod:container)\ndevspace ./app # \n',
       )
       await after.reconcileAll()
       await vi.advanceTimersByTimeAsync(3000)
@@ -1148,7 +1607,7 @@ describe('Service', () => {
         'send-keys',
         '-t',
         '=devdock-svc-a:',
-        'pnpm run dev',
+        expect.stringContaining('then pnpm run dev; fi'),
         'Enter',
       ])
     } finally {
@@ -1164,7 +1623,10 @@ describe('Service', () => {
     before.rescan()
     before.setStartupCommand('svc-a', 'pnpm run dev')
     await before.start('svc-a')
-    writeFileSync(join(root, 'logs', 'svc-a.dev.log'), 'term  Opening shell to svc-a\n') // shell is open
+    writeFileSync(
+      join(root, 'logs', 'svc-a.dev.log'),
+      'term  Opening shell to svc-a\ndevspace ./app # \n',
+    ) // shell is open
 
     let ready = false
     const runner = vi.fn(async (cmd: string, args: string[]): Promise<RunResult> => {
@@ -1219,7 +1681,7 @@ describe('Service', () => {
         'send-keys',
         '-t',
         '=devdock-svc-a:',
-        'pnpm run dev',
+        expect.stringContaining('then pnpm run dev; fi'),
         'Enter',
       ])
     } finally {
@@ -1472,6 +1934,7 @@ describe('Service', () => {
   it('refuses start/build while the AWS credential cannot be warmed', async () => {
     const runner = cannedRunner('{"items":[]}', false)
     const awsCreds = {
+      status: () => ({ state: 'ok' }),
       configured: () => true,
       fresh: () => false,
       warm: async () => ({ ok: false, message: 'AWS sign-in did not complete in time' }),
@@ -1487,10 +1950,29 @@ describe('Service', () => {
     expect(svc.logs('svc-a').some((l) => l.includes('did not complete in time'))).toBe(true)
   })
 
+  it('returns the open AWS sign-in URL instead of blocking a direct verb on it', async () => {
+    const warm = vi.fn(() => new Promise(() => {}))
+    const awsCreds = {
+      status: () => ({ state: 'pending', loginUrl: 'https://sso.example/login' }),
+      configured: () => true,
+      fresh: () => false,
+      warm,
+    } as unknown as AwsCreds
+    const svc = new Service(
+      { roots: [root], stateFile },
+      { runner: cannedRunner('{"items":[]}', false), awsCreds },
+    )
+    svc.rescan()
+    const r = await svc.build('svc-a')
+    expect(r).toMatchObject({ code: 1, stderr: expect.stringContaining('sso.example/login') })
+    expect(warm).not.toHaveBeenCalled()
+  })
+
   it('shows pending AWS sign-in on the restart receipt before deploying', async () => {
     const runner = cannedRunner(READY_PODS, false)
     let finishAuth = (_: { ok: boolean; message: string }) => {}
     const awsCreds = {
+      status: () => ({ state: 'pending' }),
       configured: () => true,
       fresh: () => false,
       warm: (onSignInPending: () => void) => {
@@ -1523,6 +2005,7 @@ describe('Service', () => {
     const runner = cannedRunner('{"items":[]}', false)
     const warm = vi.fn(async () => ({ ok: true }))
     const awsCreds = {
+      status: () => ({ state: 'ok' }),
       configured: () => true,
       fresh: () => false,
       warm,
@@ -1822,6 +2305,436 @@ describe('Service replicas', () => {
     return { svc, runner }
   }
 
+  const routedCluster = () => {
+    const base = cannedRunner('{"items":[]}', false)
+    const parent = {
+      metadata: { resourceVersion: '1', annotations: {} as Record<string, string> },
+      spec: {
+        type: 'ClusterIP',
+        selector: { svc: 'parent-api', app: 'parent' } as Record<string, string>,
+      },
+    }
+    const annotation = 'devdock.dev/replica-route'
+    const claim = () => parent.metadata.annotations[annotation]
+    const pods = [
+      {
+        metadata: { name: 'parent-r1-api-devspace-abc', uid: 'pod-1' },
+        status: {
+          phase: 'Running',
+          containerStatuses: [{ ready: true, restartCount: 0 }],
+          conditions: [{ type: 'Ready', status: 'True' }],
+        },
+      },
+    ]
+    let ready = false
+    let extraPod = false
+    let patchUnavailable = false
+    let beforePatch: (() => Promise<void>) | undefined
+    let beforeRemoval: (() => Promise<void>) | undefined
+    const success = (data?: unknown) => ({
+      code: 0,
+      stdout: data === undefined ? '' : JSON.stringify(data),
+      stderr: '',
+    })
+    const runner = vi.fn(async (cmd: string, args: string[]) => {
+      if (cmd === 'git' && args[2] === 'worktree' && args[3] === 'remove') {
+        await beforeRemoval?.()
+        rmSync(args[5] ?? '', { recursive: true, force: true })
+      }
+      if (cmd === 'tmux' && args[0] === 'list-panes')
+        return { code: 0, stdout: ready ? 'devdock-parent-r1-api 0\n' : '', stderr: '' }
+      if (cmd === 'kubectl') {
+        if (args[0] === 'config' && args[1] === 'current-context')
+          return { code: 0, stdout: 'dev-context\n', stderr: '' }
+        if (args[0] === 'get' && args[1] === 'service') {
+          if (args[2] === 'parent-api') return success(parent)
+          if (args[2] === 'parent-r1-api')
+            return success({
+              metadata: { resourceVersion: '2' },
+              spec: { type: 'ClusterIP', selector: { svc: 'parent-r1-api' } },
+            })
+          return success()
+        }
+        if (args[0] === 'get' && args[1] === 'pods') {
+          return success({
+            items: ready
+              ? [
+                  ...pods,
+                  ...(extraPod && args.includes('-l')
+                    ? [{ metadata: { name: 'parent-api-abc', uid: 'parent' } }]
+                    : []),
+                ]
+              : [],
+          })
+        }
+        if (args[0] === 'patch' && args[1] === 'service') {
+          const ops = JSON.parse(args[args.indexOf('-p') + 1] ?? '') as {
+            op: string
+            path: string
+            value?: unknown
+          }[]
+          expect(args).toContain('dev-context')
+          if (beforePatch) await beforePatch()
+          if (patchUnavailable || ops[0]?.value !== parent.metadata.resourceVersion)
+            return { code: 1, stdout: '', stderr: 'patch rejected' }
+          for (const op of ops.slice(1)) {
+            if (op.op === 'remove') delete parent.metadata.annotations[annotation]
+            else if (op.path.endsWith('/selector'))
+              parent.spec.selector = op.value as Record<string, string>
+            else parent.metadata.annotations[annotation] = op.value as string
+          }
+          parent.metadata.resourceVersion = String(Number(parent.metadata.resourceVersion) + 1)
+          return success()
+        }
+      }
+      return base(cmd, args)
+    })
+    const daemon = (file = stateFile) => {
+      const svc = new Service(
+        { roots: [root], stateFile: file },
+        {
+          runner,
+          streamSpawner: fakeStreamSpawner().spawner,
+        },
+      )
+      svc.rescan()
+      vi.spyOn(svc, 'start').mockResolvedValue(success())
+      return svc
+    }
+    const synced = () => {
+      mkdirSync(join(root, 'logs'), { recursive: true })
+      writeFileSync(join(root, 'logs', 'parent-r1.api.dev.log'), 'Initial sync completed\n')
+    }
+    return {
+      daemon,
+      parent,
+      claim,
+      runner,
+      beforePatch: (hook: () => Promise<void>) => {
+        beforePatch = hook
+      },
+      beforeRemoval: (hook: () => Promise<void>) => {
+        beforeRemoval = hook
+      },
+      synced,
+      ready: (initialSync = true) => {
+        ready = true
+        if (initialSync) synced()
+      },
+      stripClaim: () => {
+        delete parent.metadata.annotations[annotation]
+        parent.metadata.resourceVersion = String(Number(parent.metadata.resourceVersion) + 1)
+      },
+      includeParentPod: (include: boolean) => {
+        extraPod = include
+      },
+      patchUnavailable: (unavailable: boolean) => {
+        patchUnavailable = unavailable
+      },
+    }
+  }
+
+  it('routes the default Service only after the replica is ready and restores the full selector on delete', async () => {
+    makeParent()
+    const cluster = routedCluster()
+    const svc = cluster.daemon()
+    const created = await svc.createReplica('parent', 'feature', { route: true })
+    expect(created.route).toEqual({
+      owner: created.id,
+      workload: 'api',
+      namespace: 'ns',
+      service: 'parent-api',
+      state: 'pending',
+    })
+    expect(cluster.parent.spec.selector).toEqual({ svc: 'parent-api', app: 'parent' })
+
+    cluster.ready()
+    cluster.includeParentPod(true)
+    await svc.reconcileAll()
+    expect(svc.listReplicas()[0]?.route?.state).toBe('pending')
+    cluster.includeParentPod(false)
+    await svc.reconcileOne(created.id)
+    expect(cluster.parent.spec.selector).toEqual({ svc: 'parent-r1-api' })
+    expect((await svc.lookupWithRoutes('parent'))?.replicaRoutes?.[0]).toMatchObject({
+      owner: created.id,
+      state: 'active',
+    })
+    await svc.deleteReplica(created.id)
+    expect(cluster.parent.spec.selector).toEqual({ svc: 'parent-api', app: 'parent' })
+    expect(cluster.claim()).toBeUndefined()
+    expect(svc.listReplicas()).toEqual([])
+  })
+
+  it('gives the route back when the replica fails to launch', async () => {
+    makeParent()
+    const cluster = routedCluster()
+    const svc = cluster.daemon()
+    vi.spyOn(svc, 'start').mockResolvedValue({ code: 1, stdout: '', stderr: 'dev failed' })
+    const created = await svc.createReplica('parent', 'feature', { route: true })
+    await vi.waitFor(() => expect(svc.listReplicas()[0]?.route?.state).toBe('released'))
+    expect(cluster.claim()).toBeUndefined()
+    expect(svc.getOperation(created.operationId ?? '')).toMatchObject({
+      kind: 'replica_create',
+      state: 'failed',
+    })
+  })
+
+  it('waits for initial file sync even when the replacement pod is already ready', async () => {
+    makeParent()
+    const cluster = routedCluster()
+    const svc = cluster.daemon()
+    const created = await svc.createReplica('parent', 'feature', { route: true })
+    cluster.ready(false)
+    await svc.reconcileOne(created.id)
+    expect(svc.listReplicas()[0]?.route?.state).toBe('pending')
+    expect(cluster.parent.spec.selector).toEqual({ svc: 'parent-api', app: 'parent' })
+
+    cluster.synced()
+    await svc.reconcileOne(created.id)
+    expect(svc.listReplicas()[0]?.route?.state).toBe('active')
+    expect(cluster.parent.spec.selector).toEqual({ svc: 'parent-r1-api' })
+  })
+
+  it('activates a ready replacement even after >512 KiB of dev logs scroll past the sync marker', async () => {
+    makeParent()
+    const cluster = routedCluster()
+    const svc = cluster.daemon()
+    const created = await svc.createReplica('parent', 'feature', { route: true })
+    cluster.ready(false)
+    mkdirSync(join(root, 'logs'), { recursive: true })
+    const noise = `${'x'.repeat(1023)}\n`.repeat(600)
+    writeFileSync(join(root, 'logs', 'parent-r1.api.dev.log'), `Initial sync completed\n${noise}`)
+    await svc.reconcileOne(created.id)
+    expect(svc.listReplicas()[0]?.route?.state).toBe('active')
+    expect(cluster.parent.spec.selector).toEqual({ svc: 'parent-r1-api' })
+  })
+
+  it('refuses a second daemon claim when annotation loss leaves the Service pointing at a replica', async () => {
+    makeParent()
+    const cluster = routedCluster()
+    const svc = cluster.daemon()
+    const other = cluster.daemon(join(root, 'peer.json'))
+    const created = await svc.createReplica('parent', 'feature', { route: true })
+    cluster.ready()
+    await svc.reconcileOne(created.id)
+    cluster.stripClaim()
+    expect(cluster.parent.spec.selector).toEqual({ svc: 'parent-r1-api' })
+
+    await expect(other.createReplica('parent', 'another', { route: true })).rejects.toThrow(
+      'still selects replica parent-r1',
+    )
+    expect(cluster.claim()).toBeUndefined()
+    expect(cluster.parent.spec.selector).toEqual({ svc: 'parent-r1-api' })
+
+    await svc.deleteReplica(created.id)
+    expect(cluster.parent.spec.selector).toEqual({ svc: 'parent-api', app: 'parent' })
+    expect((await other.createReplica('parent', 'another', { route: true })).route?.state).toBe(
+      'pending',
+    )
+  })
+
+  it('restores the original selector before deleting a replica whose route annotation was stripped', async () => {
+    makeParent()
+    const cluster = routedCluster()
+    const svc = cluster.daemon()
+    const created = await svc.createReplica('parent', 'feature', { route: true })
+    cluster.ready()
+    await svc.reconcileOne(created.id)
+    cluster.stripClaim()
+    expect(cluster.parent.spec.selector).toEqual({ svc: 'parent-r1-api' })
+
+    cluster.patchUnavailable(true)
+    await expect(svc.deleteReplica(created.id)).rejects.toThrow('patch rejected')
+    expect(svc.listReplicas()[0]?.route?.state).toBe('restoring')
+    expect(cluster.parent.spec.selector).toEqual({ svc: 'parent-r1-api' })
+    expect(cluster.runner).not.toHaveBeenCalledWith('helm', expect.arrayContaining(['uninstall']))
+
+    cluster.patchUnavailable(false)
+    await svc.deleteReplica(created.id)
+    expect(cluster.parent.spec.selector).toEqual({ svc: 'parent-api', app: 'parent' })
+    expect(cluster.claim()).toBeUndefined()
+    expect(svc.listReplicas()).toEqual([])
+  })
+
+  it('joins a simultaneous expiry to the manual delete and preserves the reused route', async () => {
+    makeParent()
+    const cluster = routedCluster()
+    const svc = cluster.daemon()
+    const created = await svc.createReplica('parent', 'old', { route: true })
+    let finishFirst = () => {}
+    let finishSecond = () => {}
+    const first = new Promise<void>((resolve) => {
+      finishFirst = resolve
+    })
+    const second = new Promise<void>((resolve) => {
+      finishSecond = resolve
+    })
+    let attempts = 0
+    cluster.beforeRemoval(() => (++attempts === 1 ? first : second))
+
+    const manual = svc.deleteReplica(created.id)
+    await vi.waitFor(() => expect(attempts).toBe(1))
+    const expiry = svc.gcReplicas(created.createdAt + 3 * 24 * 60 * 60 * 1000)
+    finishFirst()
+    await manual
+    const replacement = await svc.createReplica('parent', 'new', { route: true })
+    finishSecond()
+
+    expect(await expiry).toEqual([created.id])
+    expect(attempts).toBe(1)
+    expect(replacement.id).toBe(created.id)
+    expect(svc.listReplicas()).toMatchObject([{ id: created.id, branch: 'new' }])
+    const token = new StateStore(stateFile).getReplica(created.id)?.route?.token
+    expect(token).toBeDefined()
+    expect(JSON.parse(cluster.claim() ?? '{}')).toMatchObject({ token })
+  })
+
+  it('rejects concurrent claims across daemons until the owner explicitly releases the route', async () => {
+    makeParent()
+    const cluster = routedCluster()
+    const svc = cluster.daemon()
+    const other = cluster.daemon(join(root, 'peer.json'))
+    const created = await svc.createReplica('parent', 'feature', {
+      route: true,
+      requestId: 'retry',
+    })
+    await expect(svc.createReplica('parent', 'feature', { requestId: 'retry' })).rejects.toThrow(
+      'different options',
+    )
+    await expect(other.createReplica('parent', 'another', { route: true })).rejects.toThrow(
+      `owned by replica ${created.id}`,
+    )
+    expect((await other.status('parent'))?.replicaRoutes?.[0]).toMatchObject({
+      owner: created.id,
+      state: 'pending',
+    })
+    await svc.releaseReplicaRoute(created.id)
+    expect(svc.listReplicas()[0]?.route?.state).toBe('released')
+    expect((await other.createReplica('parent', 'another', { route: true })).route?.state).toBe(
+      'pending',
+    )
+  })
+
+  it('uses the Service version to arbitrate two simultaneous claims', async () => {
+    makeParent()
+    const cluster = routedCluster()
+    const svc = cluster.daemon()
+    let arrived = 0
+    let proceed: () => void = () => {}
+    const bothRead = new Promise<void>((resolve) => {
+      proceed = resolve
+    })
+    cluster.beforePatch(async () => {
+      arrived++
+      if (arrived === 2) proceed()
+      await bothRead
+    })
+    const results = await Promise.allSettled([
+      svc.createReplica('parent', 'first', { route: true }),
+      svc.createReplica('parent', 'second', { route: true }),
+    ])
+    const result = results.find((result) => result.status === 'fulfilled')
+    expect(result?.value.route?.state).toBe('pending')
+    expect(results.find((result) => result.status === 'rejected')?.reason.message).toContain(
+      `owned by replica ${result?.value.id}`,
+    )
+    expect(svc.listReplicas()).toEqual([result?.value])
+  })
+
+  it('reuses a routed request that retries before the cluster acknowledges it', async () => {
+    makeParent()
+    const cluster = routedCluster()
+    const svc = cluster.daemon()
+    let onPatch: () => void = () => {}
+    let proceed: () => void = () => {}
+    const patching = new Promise<void>((resolve) => {
+      onPatch = resolve
+    })
+    const acknowledged = new Promise<void>((resolve) => {
+      proceed = resolve
+    })
+    cluster.beforePatch(async () => {
+      onPatch()
+      await acknowledged
+    })
+    const options = { route: true, requestId: 'same-request' }
+    const first = svc.createReplica('parent', 'feature', options)
+    await patching
+    let retried = false
+    const retry = svc.createReplica('parent', 'feature', options).then((created) => {
+      retried = true
+      return created
+    })
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    const completedBeforeClaim = retried
+    proceed()
+    const [created, reused] = await Promise.all([first, retry])
+    expect(completedBeforeClaim).toBe(false)
+    expect(reused).toEqual(created)
+    expect(svc.listReplicas()).toHaveLength(1)
+  })
+
+  it.each(['expiry', 'restart'])(
+    'restores a routed Service on %s and retries failed writes',
+    async (cleanup) => {
+      makeParent()
+      const cluster = routedCluster()
+      const original = cluster.daemon()
+      const created = await original.createReplica('parent', 'feature', { route: true })
+      cluster.ready()
+      await original.reconcileOne(created.id)
+      expect(cluster.parent.spec.selector).toEqual({ svc: 'parent-r1-api' })
+
+      cluster.patchUnavailable(true)
+      const svc = cleanup === 'restart' ? cluster.daemon() : original
+      const expire = () => svc.gcReplicas(created.createdAt + 3 * 24 * 60 * 60 * 1000)
+      if (cleanup === 'expiry') expect(await expire()).toEqual([])
+      else await svc.reconcileAll()
+      expect(svc.listReplicas()[0]?.route?.state).toBe('restoring')
+      expect(cluster.claim()).toBeDefined()
+
+      cluster.patchUnavailable(false)
+      if (cleanup === 'expiry') expect(await expire()).toEqual([created.id])
+      else {
+        await svc.reconcileAll()
+        expect(svc.listReplicas()[0]?.route?.state).toBe('released')
+      }
+      expect(cluster.parent.spec.selector).toEqual({ svc: 'parent-api', app: 'parent' })
+      expect(cluster.claim()).toBeUndefined()
+    },
+  )
+
+  it('restores the Service on restart even if the local route acknowledgement was lost', async () => {
+    makeParent()
+    const cluster = routedCluster()
+    const original = cluster.daemon()
+    const created = await original.createReplica('parent', 'feature', { route: true })
+    cluster.ready()
+    await original.reconcileOne(created.id)
+    const store = new StateStore(stateFile)
+    const route = store.getReplica(created.id)?.route
+    if (!route) throw new Error('missing recovery target')
+    store.updateReplica(created.id, { route: { ...route, state: 'pending' } })
+    rmSync(replicaPath(created.id), { recursive: true, force: true })
+    await cluster.daemon().reconcileAll()
+    expect(cluster.parent.spec.selector).toEqual({ svc: 'parent-api', app: 'parent' })
+    expect(cluster.claim()).toBeUndefined()
+  })
+
+  it('never overwrites a selector changed by another operator during the session', async () => {
+    makeParent()
+    const cluster = routedCluster()
+    const svc = cluster.daemon()
+    const created = await svc.createReplica('parent', 'feature', { route: true })
+    cluster.ready()
+    await svc.reconcileOne(created.id)
+    cluster.parent.spec.selector = { svc: 'operator-selected' }
+    await svc.reconcileOne(created.id)
+    expect(svc.listReplicas()[0]?.route?.state).toBe('released')
+    expect(cluster.parent.spec.selector).toEqual({ svc: 'operator-selected' })
+    expect(cluster.claim()).toBeUndefined()
+  })
+
   it('reuses a replica request across concurrent retries and daemon restarts', async () => {
     makeParent()
     const { svc, runner } = newService()
@@ -1887,6 +2800,27 @@ describe('Service replicas', () => {
     expect((await svc.createReplica('parent', 'other')).id).toBe('parent-r2')
     mkdirSync(replicaPath('parent-r3'), { recursive: true })
     expect((await svc.createReplica('parent', 'third')).id).toBe('parent-r4')
+  })
+
+  it('makes a replica worktree and its build inputs readable after a restrictive checkout', async () => {
+    const base = cannedRunner('{"items":[]}', false)
+    const runner = vi.fn(async (cmd: string, args: string[]) => {
+      if (cmd === 'git' && args[2] === 'worktree' && args[3] === 'add') {
+        const path = args[5] as string
+        mkdirSync(path, { mode: 0o700 })
+        writeFileSync(join(path, 'composer.json'), '{}', { mode: 0o600 })
+        mkdirSync(join(path, 'scripts'))
+        chmodSync(join(path, 'scripts'), 0o700)
+        writeFileSync(join(path, 'scripts', 'entrypoint'), '#!/bin/sh', { mode: 0o700 })
+      }
+      if (cmd === 'chmod') return run(cmd, args)
+      return base(cmd, args)
+    })
+    const { svc } = newService(runner)
+    const replica = await svc.createReplica('svc-a', 'feature')
+    expect(statSync(replica.path).mode & 0o777).toBe(0o755)
+    expect(statSync(join(replica.path, 'composer.json')).mode & 0o777).toBe(0o644)
+    expect(statSync(join(replica.path, 'scripts', 'entrypoint')).mode & 0o777).toBe(0o755)
   })
 
   it('rejects replica-of-replica and blank branches', async () => {
@@ -2030,6 +2964,7 @@ describe('Service replicas', () => {
     let releaseStart = () => {}
     let warms = 0
     const awsCreds = {
+      status: () => ({ state: 'ok' }),
       configured: () => false,
       fresh: () => true,
       // create's own gate passes; the background start parks on the second.
@@ -2210,6 +3145,27 @@ describe('Service replicas', () => {
     expect(svc.listReplicas()).toEqual([])
   })
 
+  it('keeps a live shared release when deleting a replica with a missing checkout', async () => {
+    const id = 'missing-replica'
+    const path = join(root, '.devdock-missing-replica')
+    new StateStore(stateFile).addReplica({
+      id,
+      parentId: 'svc-a',
+      path,
+      branch: 'feature',
+      configPaths: [join(path, 'devspace.yaml')],
+      releases: ['svc-a', 'unused-release'],
+      namespace: 'ns',
+      createdAt: Date.now(),
+    })
+    const { svc, runner } = newService(cannedRunner('{"items":[]}', true))
+    await svc.deleteReplica(id)
+
+    expect(runner).not.toHaveBeenCalledWith('helm', ['uninstall', 'svc-a', '-n', 'ns'])
+    expect(runner).toHaveBeenCalledWith('helm', ['uninstall', 'unused-release', '-n', 'ns'])
+    expect(svc.listReplicas()).toEqual([])
+  })
+
   it('stop uninstalls a non-api release the purge pipeline left behind, never the api one', async () => {
     makeParent()
     const released = new Set(['parent-api', 'parent-worker'])
@@ -2368,6 +3324,7 @@ describe('Service.wait', () => {
       kubectlAllowed: () => true,
     } as unknown as AuthManager
     const awsCreds = {
+      status: () => ({ state: 'ok' }),
       configured: () => false,
       fresh: () => true,
       warm: async () => ({ ok: !(denied && gate === 'aws') }),

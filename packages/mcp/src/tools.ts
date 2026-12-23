@@ -2,10 +2,25 @@
 // (verbs, exec, namespace/auth mutation, terminals) only when the server runs
 // with rw scope — this is the "ro/rw via token scope" gate. Each tool is a
 // thin call into the daemon client.
-import type { LogSource, RepoState, WorkflowAction } from '@devdock/core'
+import { StringDecoder } from 'node:string_decoder'
+import type {
+  LogSource,
+  PHP_TEST_PROFILES,
+  RepoState,
+  TestOutputStream,
+  WorkflowAction,
+} from '@devdock/core'
 import { z } from 'zod'
 import type { DaemonClient, MoveFollowUp, RepoVerb, VerbResult } from './client.js'
 import { sandboxTools } from './sandboxTools.js'
+
+// Keep @devdock/mcp runtime-free of @devdock/core so standalone pnpm deploy
+// bundles do not need the core package at runtime.
+export const MCP_PHP_TEST_PROFILES = [
+  'php-7.1',
+  'php-8.1',
+  'php-8.5',
+] as const satisfies typeof PHP_TEST_PROFILES
 
 export type Scope = 'ro' | 'rw'
 
@@ -76,6 +91,13 @@ const VERBS: Array<{ verb: RepoVerb; description: string }> = [
   },
 ]
 
+function incompleteUtf8Bytes(bytes: Buffer): number {
+  for (let i = bytes.length - 1; i >= Math.max(0, bytes.length - 3); i--) {
+    if (((bytes[i] ?? 0) & 0xc0) !== 0x80) return bytes.length - i
+  }
+  return 0
+}
+
 /** All tool definitions, regardless of scope. */
 export function allTools(client: DaemonClient): ToolDef[] {
   return [
@@ -127,7 +149,7 @@ export function allTools(client: DaemonClient): ToolDef[] {
       name: 'devdock_prerequisites',
       scope: 'rw',
       description:
-        'Run only the prerequisite commands configured locally by this machine owner. Commands and their output are not exposed; returns passed, failed or unknown. Does not deploy or repair infrastructure.',
+        'Run only the prerequisite commands configured locally by this machine owner. Commands and their output are not exposed; returns passed, failed or unknown. Includes the running daemon build and any warning about drift from main.',
       inputSchema: {
         ...repoArg,
         ...workloadArg,
@@ -170,10 +192,39 @@ export function allTools(client: DaemonClient): ToolDef[] {
     },
     {
       name: 'devdock_status',
-      description: 'Get the full reconciled state of one repo (status, workloads, pods, session).',
+      description:
+        'Get repo and workload status, replica Service routes and their owners, pod diagnostics when unhealthy, and the running daemon build.',
       scope: 'ro',
       inputSchema: repoArg,
       handler: async (a) => JSON.stringify(await client.status(a.repo as string), null, 2),
+    },
+    {
+      name: 'devdock_test_result',
+      description:
+        'Read an isolated test run and exit code. Select stdout or stderr to read an output page, and use nextOffset to continue.',
+      scope: 'ro',
+      inputSchema: {
+        run: z.string().uuid(),
+        stream: z.enum(['stdout', 'stderr']).optional(),
+        offset: z.number().int().nonnegative().optional(),
+      },
+      handler: async (a) => {
+        const id = a.run as string
+        const status = await client.testStatus(id)
+        if (a.stream === undefined) return JSON.stringify(status, null, 2)
+        const page = await client.testOutput(
+          id,
+          a.stream as TestOutputStream,
+          a.offset as number | undefined,
+        )
+        const bytes = Buffer.from(page.data, 'base64')
+        const decoder = new StringDecoder('utf8')
+        const output = page.eof ? decoder.end(bytes) : decoder.write(bytes)
+        // Request any unfinished UTF-8 code point again with the next page.
+        const tail = decoder.end()
+        const nextOffset = page.nextOffset - (tail ? incompleteUtf8Bytes(bytes) : 0)
+        return JSON.stringify({ ...status, output, nextOffset, eof: page.eof }, null, 2)
+      },
     },
     {
       name: 'devdock_logs',
@@ -211,7 +262,7 @@ export function allTools(client: DaemonClient): ToolDef[] {
     {
       name: 'devdock_wait',
       description:
-        'Wait for readiness instead of running sleep: ready=pod Ready, http={path,status}=HTTP status on the workload ingress path (default 200), contains=new log marker, or status=workload status. Conditions are ORed. Returns immediately if an operation failed or the target needs a lifecycle action. Pass operationId to follow a specific operation. Log watching starts now unless a cursor is given. All probes share timeoutMs.',
+        'Wait for readiness instead of running sleep: ready=pod Ready, http={path,status}=HTTP status on the workload ingress path (default 200), contains=new log marker, or status=workload status. Conditions are ORed. Returns immediately if an operation failed or the target needs a lifecycle action. Pass operationId to follow a specific operation. Log watching starts now unless a cursor is given. Readiness probes share timeoutMs. Unhealthy workloads include pod diagnostics when available.',
       scope: 'ro',
       inputSchema: {
         ...repoArg,
@@ -265,7 +316,7 @@ export function allTools(client: DaemonClient): ToolDef[] {
         })
         const tail = `${r.status ? ` status=${r.status}` : ''} elapsedMs=${r.elapsedMs}${
           r.cursor ? ` nextCursor=${r.cursor}` : ''
-        }`
+        }${r.diagnostics ? `\n${JSON.stringify(r.diagnostics, null, 2)}` : ''}`
         if (r.matched) {
           return `matched: ${r.reason}${r.line ? ` — ${r.line}` : ''}${tail}`
         }
@@ -291,7 +342,7 @@ export function allTools(client: DaemonClient): ToolDef[] {
     {
       name: 'devdock_replica_list',
       description:
-        'List replicas (ephemeral branch-pinned parallel deployments): id, parent repo, branch, age, URL path. Replicas older than 2 days are garbage-collected automatically.',
+        'List replicas (ephemeral branch-pinned parallel deployments): id, parent repo, branch, age, URL path, and Service route owner. Replicas older than 2 days are garbage-collected automatically.',
       scope: 'ro',
       inputSchema: {},
       handler: async () => {
@@ -303,7 +354,7 @@ export function allTools(client: DaemonClient): ToolDef[] {
             const age = ageH >= 24 ? `${Math.floor(ageH / 24)}d${ageH % 24}h` : `${ageH}h`
             return `${r.id}\tparent=${r.parentId}\tbranch=${r.branch}\tage=${age}\turl=/${r.id}/${
               r.ingressApplied ? '' : ' (url pending — appears once pods run)'
-            }`
+            }${r.route ? `\troute=${r.route.state} owner=${r.route.owner} service=${r.route.namespace}/${r.route.service}${r.route.error ? ` (${r.route.error})` : ''}` : ''}`
           })
           .join('\n')
       },
@@ -318,7 +369,7 @@ export function allTools(client: DaemonClient): ToolDef[] {
     {
       name: 'devdock_auth_status',
       description:
-        'Kubernetes OIDC auth state (phase, token expiry, sign-in URL) plus AWS sign-in status (ok, required, pending), reason and login URL. awsLoginUrl is also set while AWS sign-in is pending. Neither sign-in opens a browser: hand the URL to the user. Poll this after devdock_auth_login or devdock_aws_login.',
+        'Kubernetes OIDC auth state (phase, token expiry, sign-in URL) plus AWS sign-in status (ok, required, pending), reason, login URL and expiry. AWS expiry and remaining minutes are included when session metadata is available. Neither sign-in opens a browser: hand the URL to the user. Poll this after devdock_auth_login or devdock_aws_login.',
       scope: 'ro',
       inputSchema: {},
       handler: async () => JSON.stringify(await client.auth(), null, 2),
@@ -384,6 +435,12 @@ export function allTools(client: DaemonClient): ToolDef[] {
       inputSchema: {
         ...repoArg,
         branch: z.string().min(1).describe('local branch to pin the replica to'),
+        route: z
+          .boolean()
+          .optional()
+          .describe(
+            "Temporarily route the parent's default workload Service to this replica once ready",
+          ),
         requestId: z
           .string()
           .regex(/^[A-Za-z0-9_-]{1,128}$/)
@@ -402,10 +459,26 @@ export function allTools(client: DaemonClient): ToolDef[] {
           a.branch as string,
           a.ownImage as boolean | undefined,
           a.requestId as string | undefined,
+          a.route as boolean | undefined,
         )
         const how = r.ownImage ? 'building its own image, then deploying' : 'deploying'
         const receipt = r.operationId ? ` with operationId=${r.operationId}` : ''
-        return `created ${r.id} from ${r.branch} — ${how} in the background; poll devdock_wait ${r.id}${receipt}`
+        const routeHint = r.route ? `; check devdock_status ${r.id} for route activation` : ''
+        return [
+          `created ${r.id} from ${r.branch} — ${how} in the background; poll devdock_wait ${r.id}${receipt}${routeHint}`,
+          ...(r.warnings ?? []),
+        ].join('\n')
+      },
+    },
+    {
+      name: 'devdock_replica_release_route',
+      description:
+        'Restore the parent Service selector and keep the replica running on its own URL.',
+      scope: 'rw',
+      inputSchema: { replica: z.string().describe('replica id (from devdock_replica_list)') },
+      handler: async (a) => {
+        await client.replicaReleaseRoute(a.replica as string)
+        return `released route for ${a.replica}`
       },
     },
     {
@@ -418,6 +491,39 @@ export function allTools(client: DaemonClient): ToolDef[] {
         await client.replicaDelete(a.replica as string)
         return `deleted ${a.replica}`
       },
+    },
+    {
+      name: 'devdock_test',
+      description:
+        'Run a PHP suite in a disposable Docker container on the daemon host. Returns a run id immediately. Use devdock_test_result for the exit code and full output. The source is HEAD by default. The suite runs without network access.',
+      scope: 'rw',
+      inputSchema: {
+        ...repoArg,
+        ref: z.string().min(1).optional().describe('Git ref on the daemon host'),
+        worktree: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Absolute path to a worktree of this repo on the daemon host'),
+        profile: z.enum(MCP_PHP_TEST_PROFILES).optional(),
+        command: z
+          .string()
+          .min(1)
+          .max(8192)
+          .optional()
+          .describe('Shell command in the test container; defaults to PHPUnit'),
+        timeoutMs: z.number().int().positive().max(3_600_000).optional(),
+      },
+      handler: async (a) =>
+        JSON.stringify(
+          await client.startTest(a.repo as string, {
+            ref: a.ref as string | undefined,
+            worktree: a.worktree as string | undefined,
+            profile: a.profile as string | undefined,
+            command: a.command as string | undefined,
+            timeoutMs: a.timeoutMs as number | undefined,
+          }),
+        ),
     },
     {
       name: 'devdock_run',

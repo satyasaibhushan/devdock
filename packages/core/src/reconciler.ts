@@ -1,9 +1,15 @@
 // reconciler — state comes from the cluster, never from memory (spec §6).
 // Queries kubectl for pod + deployment reality, checks the tmux session,
 // derives status.
-import { type RunResult, run } from './exec.js'
+import { type RunOptions, type RunResult, run } from './exec.js'
 import { parseIngressUrls } from './ingressUrl.js'
 import { lifecycleActions } from './lifecycle.js'
+import {
+  type ContainerStatus,
+  latestTermination,
+  podSchedulingFailure,
+  podTermination,
+} from './podDiagnostics.js'
 import { replicaIngressHostPrefix } from './replicas.js'
 import type {
   DeploymentInfo,
@@ -15,11 +21,7 @@ import type {
 } from './types.js'
 import { assembleState } from './workloads.js'
 
-type Runner = (
-  cmd: string,
-  args: string[],
-  opts?: { cwd?: string; timeoutMs?: number },
-) => Promise<RunResult>
+type Runner = (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>
 
 /** Cap on one cluster read. A hung API server (VPN down, cluster gone) must
  *  fail the read, not leave kubectl processes piling up behind every tick. */
@@ -80,6 +82,10 @@ function matchByName<T extends { name: string }>(
   )
 }
 
+export function matchesWorkloadName(name: string, workload: string, knownNames: string[]): boolean {
+  return matchByName([{ name }], workload, knownNames).length > 0
+}
+
 /** Keep only pods that belong to this repo by devspace's naming convention.
  *  Without this, an unscoped namespace query attributes every pod (e.g. a
  *  crashed `registry`) to every repo. */
@@ -96,35 +102,29 @@ export function matchDeployments(
   return matchByName(deployments, name, knownNames)
 }
 
-/** Parse `kubectl get pods -o json` into PodInfo[]. Defensive against junk. */
-export function parsePods(json: string): PodInfo[] {
-  let doc: unknown
+function listItems(json: string): unknown[] | null {
   try {
-    doc = JSON.parse(json)
+    const doc = JSON.parse(json) as { items?: unknown } | null
+    return Array.isArray(doc?.items) ? doc.items : null
   } catch {
-    return []
+    return null
   }
-  const items = (doc as { items?: unknown })?.items
-  if (!Array.isArray(items)) return []
+}
 
+/** Parse `kubectl get pods -o json` into PodInfo[]. */
+export function parsePods(json: string): PodInfo[] {
+  return podInfos(listItems(json) ?? [])
+}
+
+function podInfos(items: unknown[], deleting = false): PodInfo[] {
   const pods: PodInfo[] = []
   for (const item of items) {
-    const meta = (item as { metadata?: { name?: string; deletionTimestamp?: string | null } })
-      .metadata
+    const meta = (
+      item as { metadata?: { name?: string; uid?: string; deletionTimestamp?: string | null } }
+    ).metadata
     // Lost nodes can retain ready container statuses after eviction begins.
-    if (meta?.deletionTimestamp != null) continue
+    if ((meta?.deletionTimestamp != null) !== deleting) continue
     const status = (item as { status?: Record<string, unknown> }).status ?? {}
-    type ContainerStatus = {
-      ready?: boolean
-      name: string
-      imageID?: string
-      restartCount?: number
-      state?: {
-        waiting?: { reason?: string }
-        terminated?: { exitCode?: number; reason?: string }
-      }
-      lastState?: { terminated?: { exitCode?: number; reason?: string } }
-    }
     const containers = (status.containerStatuses as ContainerStatus[] | undefined) ?? []
     const initContainers = (status.initContainerStatuses as ContainerStatus[] | undefined) ?? []
     const crashing = [...containers, ...initContainers].find(
@@ -148,6 +148,11 @@ export function parsePods(json: string): PodInfo[] {
     ]
       .filter(Boolean)
       .join(': ')
+    const terminationInfo = podTermination(meta?.name ?? '<unknown>', status, [
+      ...containers,
+      ...initContainers,
+    ])
+    const schedulingFailure = podSchedulingFailure(status)
     const restartCount = containers.reduce((sum, c) => sum + (c.restartCount ?? 0), 0)
     const ready = containers.length > 0 && containers.every((c) => c.ready === true)
     const spec = (item as { spec?: { nodeName?: string } }).spec
@@ -159,7 +164,20 @@ export function parsePods(json: string): PodInfo[] {
       ...(scheduled !== undefined ? { scheduled } : {}),
       ...(spec?.nodeName ? { node: spec.nodeName } : {}),
       ...(imagePulled ? { imagePulled: true } : {}),
+      ...(terminationInfo
+        ? {
+            termination: {
+              ...terminationInfo,
+              ...(meta?.deletionTimestamp && !terminationInfo.at
+                ? { at: meta.deletionTimestamp }
+                : {}),
+              ...(spec?.nodeName ? { node: spec.nodeName } : {}),
+            },
+          }
+        : {}),
+      ...(schedulingFailure ? { schedulingFailure } : {}),
       name: meta?.name ?? '<unknown>',
+      ...(meta?.uid ? { uid: meta.uid } : {}),
       phase: typeof status.phase === 'string' ? status.phase : 'Unknown',
       ready,
       restartCount,
@@ -175,6 +193,7 @@ export function parsePods(json: string): PodInfo[] {
         restartCount: c.restartCount ?? 0,
         ready: c.ready === true,
         init: c.init,
+        ...(c.state?.running ? { running: true } : {}),
       })),
       ...(crashing ? { crashing: true } : {}),
       ...(failureReason ? { failureReason } : {}),
@@ -185,27 +204,34 @@ export function parsePods(json: string): PodInfo[] {
 
 /** Parse `kubectl get deployments -o json` into DeploymentInfo[]. Defensive against junk. */
 export function parseDeployments(json: string): DeploymentInfo[] {
-  let doc: unknown
-  try {
-    doc = JSON.parse(json)
-  } catch {
-    return []
-  }
-  const items = (doc as { items?: unknown })?.items
-  if (!Array.isArray(items)) return []
+  return deploymentInfos(listItems(json) ?? [])
+}
 
+function deploymentInfos(items: unknown[]): DeploymentInfo[] {
   const out: DeploymentInfo[] = []
   for (const item of items) {
     const meta = (item as { metadata?: { name?: string } }).metadata
-    const spec = (item as { spec?: { replicas?: unknown } }).spec
-    const status = (item as { status?: { readyReplicas?: unknown } }).status
+    const spec = (item as { spec?: { replicas?: unknown; paused?: boolean } }).spec
+    const status = (item as { status?: { readyReplicas?: number; replicas?: number } }).status
     out.push({
       name: meta?.name ?? '<unknown>',
       replicas: typeof spec?.replicas === 'number' ? spec.replicas : 0,
       readyReplicas: typeof status?.readyReplicas === 'number' ? status.readyReplicas : 0,
+      ...(status ? { actualReplicas: status.replicas ?? 0 } : {}),
+      ...(spec?.paused === true ? { paused: true } : {}),
     })
   }
   return out
+}
+
+interface SchedulingEvent {
+  reason?: string
+  message?: string
+  involvedObject?: { kind?: string; name?: string }
+  series?: { lastObservedTime?: string }
+  lastTimestamp?: string
+  eventTime?: string
+  metadata?: { creationTimestamp?: string }
 }
 
 /** One reconcile pass's worth of kubectl list results, keyed by query shape.
@@ -222,6 +248,8 @@ export interface ClusterCache {
   /** Set once a read times out: the cluster isn't answering, so every further
    *  read this pass fails fast instead of waiting out its own timeout. */
   unreachable?: boolean
+  deletingPods?: Map<string, PodInfo[]>
+  schedulingEvents?: Map<string, SchedulingEvent[]>
   /** Every name that can claim pods/deployments this pass (repo, member, and
    *  workload-scoped names) — lets attribution give the longest name priority. */
   knownNames?: string[]
@@ -236,11 +264,13 @@ export class Reconciler {
 
   /** `undefined` = the read failed or was skipped because the cluster already
    *  timed out this pass. */
-  private async read(args: string[], cache: ClusterCache): Promise<RunResult | undefined> {
+  private async read(
+    args: string[],
+    cache: ClusterCache,
+    timeoutMs = CLUSTER_READ_TIMEOUT_MS,
+  ): Promise<RunResult | undefined> {
     if (cache.unreachable) return undefined
-    const r = await this.runner('kubectl', args, { timeoutMs: CLUSTER_READ_TIMEOUT_MS }).catch(
-      () => undefined,
-    )
+    const r = await this.runner('kubectl', args, { timeoutMs }).catch(() => undefined)
     if (r?.timedOut) cache.unreachable = true
     return r
   }
@@ -266,6 +296,7 @@ export class Reconciler {
     cache: ClusterCache,
     type: string,
     sessionDead = false,
+    sessionStartedAt?: number,
   ): Promise<WorkloadState> {
     const rawPods = await this.fetchPods(repo, cache)
     const rawDeployments = await this.fetchDeployments(repo, cache)
@@ -301,11 +332,73 @@ export class Reconciler {
       ...(sessionDead ? { sessionDead: true } : {}),
       actions: [],
     }
+    const deleting = cache.deletingPods?.get(`${repo.namespace ?? ''}|${repo.selector ?? ''}`) ?? []
+    const attributed = repo.selector ? deleting : matchPods(deleting, repo.name, cache.knownNames)
+    const lastTermination = latestTermination(
+      [...pods, ...attributed].map((pod) => pod.termination),
+    )
+    if (lastTermination) ws.lastTermination = lastTermination
+    const schedulingFailure = pods.find((pod) => pod.schedulingFailure)?.schedulingFailure
+    if (schedulingFailure) ws.schedulingFailure = schedulingFailure
     ws.actions = lifecycleActions(ws.status)
     // A failed query means the cluster view is unknown, not empty — flag it so
     // the service can hold the last known status and skip retire decisions.
     if (rawPods === null || rawDeployments === null) ws.unreachable = true
+    if (!ws.unreachable && pods.length === 0) {
+      const active = deployments.filter((d) => d.replicas > 0 && !d.paused)
+      const dev =
+        active.find((d) => d.name === `${repo.name}-devspace`) ??
+        (hasSession ? undefined : active[0])
+      if (dev) {
+        const failure = await this.fetchSchedulingFailure(repo, cache, dev.name, sessionStartedAt)
+        if (failure) ws.schedulingFailure = failure
+      }
+    }
     return ws
+  }
+
+  private async fetchSchedulingFailure(
+    repo: Repo,
+    cache: ClusterCache,
+    deployment: string,
+    sessionStartedAt?: number,
+  ): Promise<string | undefined> {
+    const key = repo.namespace ?? ''
+    cache.schedulingEvents ??= new Map()
+    const eventsByNamespace = cache.schedulingEvents
+    let events = eventsByNamespace.get(key)
+    if (!events) {
+      const args = ['get', 'events', '--field-selector', 'reason=FailedScheduling', '-o', 'json']
+      if (repo.namespace) args.push('-n', repo.namespace)
+      const r = await this.read(args, cache, 10_000)
+      events = (r?.code === 0 ? (listItems(r.stdout) ?? []) : []) as SchedulingEvent[]
+      eventsByNamespace.set(key, events)
+    }
+    let latest: { time: number; message: string } | undefined
+    for (const event of events) {
+      const pod = event?.involvedObject?.name
+      if (
+        event?.reason !== 'FailedScheduling' ||
+        event.involvedObject?.kind !== 'Pod' ||
+        typeof pod !== 'string' ||
+        !pod.startsWith(`${deployment}-`) ||
+        !matchByName([{ name: pod }], repo.name, cache.knownNames).length ||
+        typeof event.message !== 'string' ||
+        !event.message.trim()
+      )
+        continue
+      const timestamp =
+        event.series?.lastObservedTime ??
+        event.lastTimestamp ??
+        event.eventTime ??
+        event.metadata?.creationTimestamp
+      const time = timestamp ? Date.parse(timestamp) : 0
+      if (!Number.isFinite(time) || time < (sessionStartedAt ?? 0)) continue
+      if (!latest || time >= latest.time) {
+        latest = { time, message: event.message.trim().replace(/\s+/g, ' ') }
+      }
+    }
+    return latest?.message
   }
 
   private async fetchIngresses(repo: Repo, cache: ClusterCache): Promise<Map<string, string>> {
@@ -332,8 +425,13 @@ export class Reconciler {
       if (repo.namespace) args.push('-n', repo.namespace)
       if (repo.selector) args.push('-l', repo.selector)
       const r = await this.read(args, cache)
-      pods = !r || r.code !== 0 ? null : parsePods(r.stdout)
+      const items = r?.code === 0 ? listItems(r.stdout) : null
+      pods = items && podInfos(items)
       cache.pods.set(key, pods)
+      if (items) {
+        cache.deletingPods ??= new Map()
+        cache.deletingPods.set(key, podInfos(items, true))
+      }
     }
     if (pods === null) return null
     // Attribute pods to this repo by name (devspace names pods after the
@@ -354,7 +452,8 @@ export class Reconciler {
       const args = ['get', 'deployments', '-o', 'json']
       if (repo.namespace) args.push('-n', repo.namespace)
       const r = await this.read(args, cache)
-      deployments = !r || r.code !== 0 ? null : parseDeployments(r.stdout)
+      const items = r?.code === 0 ? listItems(r.stdout) : null
+      deployments = items && deploymentInfos(items)
       cache.deployments.set(key, deployments)
     }
     return deployments

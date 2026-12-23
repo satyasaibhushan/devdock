@@ -1,4 +1,5 @@
 // Shared domain types for @devdock/core.
+import type { DaemonVersion } from './daemonVersion.js'
 import type { LifecycleAction } from './lifecycle.js'
 
 /** Reconciled lifecycle state of a repo's workload (see spec §6).
@@ -91,6 +92,10 @@ export interface WorkloadState {
   pods: PodInfo[]
   deployments: DeploymentInfo[]
   hasSession: boolean
+  /** The latest scheduler message for this workload. */
+  schedulingFailure?: string
+  lastTermination?: PodTermination
+  diagnostics?: WorkloadDiagnostics
   /** The managed session's process exited, even if its pod can still run. */
   sessionDead?: boolean
   /** Lifecycle actions valid for this exact reconciled state. */
@@ -104,20 +109,53 @@ export interface WorkloadState {
 
 /** A pod observed in the cluster during reconciliation. */
 export interface PodInfo {
+  uid?: string
   scheduled?: boolean
   imagePulled?: boolean
   /** A current container failure, not historical restart counts. */
   crashing?: boolean
   /** Current container failure and its most recent termination, when reported. */
   failureReason?: string
+  termination?: PodTermination
+  schedulingFailure?: string
   name: string
   phase: string
   ready: boolean
   logContainer?: string
-  containers?: { name: string; restartCount: number; ready: boolean; init: boolean }[]
+  containers?: {
+    name: string
+    restartCount: number
+    ready: boolean
+    init: boolean
+    running?: boolean
+  }[]
   restartCount: number
   /** Node the pod is scheduled on. */
   node?: string
+}
+
+export interface PodTermination {
+  pod: string
+  reason: string
+  container?: string
+  message?: string
+  exitCode?: number
+  node?: string
+  at?: string
+}
+
+export interface ProcessRss {
+  pid: number
+  name: string
+  rssKiB: number
+}
+
+export interface WorkloadDiagnostics {
+  lastTermination?: PodTermination
+  schedulingFailure?: string
+  node?: string
+  nodeAllocatableMemory?: string
+  processRss?: { pod: string; container: string; top: ProcessRss[] }
 }
 
 /** A deployment object observed in the cluster — exists even when scaled to zero. */
@@ -127,10 +165,23 @@ export interface DeploymentInfo {
   replicas: number
   /** Ready replicas (status.readyReplicas). */
   readyReplicas: number
+  /** Replicas reported by the deployment controller. */
+  actualReplicas?: number
+  paused?: boolean
+}
+
+export interface ReplicaRouteStatus {
+  owner: string
+  namespace: string
+  service: string
+  workload: string
+  state: 'pending' | 'active' | 'restoring' | 'released'
+  error?: string
 }
 
 /** The reconciled view of a single repo (spec §6). */
 export interface RepoState {
+  daemon?: DaemonVersion
   repo: Repo
   /** Aggregate status across workloads — the most attention-worthy one (see
    *  `aggregateStatus`). For single-workload repos this is just its status. */
@@ -152,6 +203,7 @@ export interface RepoState {
   startupCommand?: string
   /** Commands auto-run once each pod type's `devspace dev` session is ready. */
   startupCommands?: Record<string, string>
+  replicaRoutes?: ReplicaRouteStatus[]
 }
 
 /** Terminal access mode (spec §8). */

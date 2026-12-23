@@ -1,7 +1,9 @@
-import type { RepoState } from '@devdock/core'
+import { readFileSync, readdirSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { PHP_TEST_PROFILES, type RepoState } from '@devdock/core'
 import { describe, expect, it, vi } from 'vitest'
 import type { DaemonClient, VerbResult } from './client.js'
-import { allTools, renderList, toolsForScope } from './tools.js'
+import { MCP_PHP_TEST_PROFILES, allTools, renderList, toolsForScope } from './tools.js'
 
 const ok: VerbResult = { ok: true, code: 0, stderr: '' }
 
@@ -122,6 +124,11 @@ function fakeClient(over: Partial<DaemonClient> = {}): DaemonClient {
       },
     ],
     replicaDelete: async () => {},
+    replicaReleaseRoute: async () => {},
+    startTest: async (repo) => ({ id: 'test-run', repo, state: 'running', startedAt: 0 }),
+    testStatus: async (id) => ({ id, repo: 'svc-a', state: 'finished', startedAt: 0, exitCode: 7 }),
+    cancelTest: async (id) => ({ id, repo: 'svc-a', state: 'interrupted', startedAt: 0 }),
+    testOutput: async () => ({ data: '', nextOffset: 0, eof: true }),
     namespace: async () => ({ current: 'uat', known: ['uat', 'prod'] }),
     setNamespace: async (ns) => ({ current: ns, known: ['uat', ns] }),
     auth: async () => ({ oidc: true, phase: 'ok', checkedAt: 1 }),
@@ -186,6 +193,7 @@ describe('toolsForScope', () => {
       'devdock_checkout',
       'devdock_list',
       'devdock_status',
+      'devdock_test_result',
       'devdock_logs',
       'devdock_wait',
       'devdock_branch_list',
@@ -218,6 +226,7 @@ describe('toolsForScope', () => {
       'devdock_checkout',
       'devdock_list',
       'devdock_status',
+      'devdock_test_result',
       'devdock_logs',
       'devdock_wait',
       'devdock_branch_list',
@@ -234,7 +243,9 @@ describe('toolsForScope', () => {
       'devdock_adopt',
       'devdock_clear',
       'devdock_replica_create',
+      'devdock_replica_release_route',
       'devdock_replica_delete',
+      'devdock_test',
       'devdock_run',
       'devdock_exec',
       'devdock_set_startup',
@@ -417,6 +428,22 @@ describe('tool handlers', () => {
     expect(output).not.toContain('timeout:')
   })
 
+  it('includes the diagnostics returned by wait', async () => {
+    const wait = async () => ({
+      matched: false,
+      reason: 'timeout' as const,
+      elapsedMs: 100,
+      diagnostics: {
+        lastTermination: { pod: 'svc-a-55', reason: 'OOMKilled' },
+        nodeAllocatableMemory: '16Gi',
+      },
+    })
+    const t = allTools(fakeClient({ wait })).find((x) => x.name === 'devdock_wait')
+    const output = await t?.handler({ repo: 'svc-a', ready: true })
+    expect(output).toContain('OOMKilled')
+    expect(output).toContain('16Gi')
+  })
+
   it('verbs pass the workload through and report ok', async () => {
     const verb = vi.fn(async () => ok)
     const t = allTools(fakeClient({ verb })).find((x) => x.name === 'devdock_restart')
@@ -475,10 +502,30 @@ describe('tool handlers', () => {
     const t = allTools(fakeClient({ replicaCreate })).find(
       (x) => x.name === 'devdock_replica_create',
     )
-    const out = await t?.handler({ repo: 'svc-a', branch: 'feature-x', requestId: 'retry-1' })
-    expect(replicaCreate).toHaveBeenCalledWith('svc-a', 'feature-x', undefined, 'retry-1')
+    const out = await t?.handler({
+      repo: 'svc-a',
+      branch: 'feature-x',
+      requestId: 'retry-1',
+      route: true,
+    })
+    expect(replicaCreate).toHaveBeenCalledWith('svc-a', 'feature-x', undefined, 'retry-1', true)
     expect(out).toContain('created svc-a-r1 from feature-x')
     expect(out).toContain('devdock_wait')
+  })
+
+  it('reports replica image warnings to the caller', async () => {
+    const client = fakeClient()
+    const t = allTools(
+      fakeClient({
+        replicaCreate: async (id, branch) => ({
+          ...(await client.replicaCreate(id, branch)),
+          warnings: ['Parent image predates the Dockerfile. Set ownImage=true to rebuild it.'],
+        }),
+      }),
+    ).find((x) => x.name === 'devdock_replica_create')
+    expect(await t?.handler({ repo: 'svc-a', branch: 'feature' })).toContain(
+      'Parent image predates the Dockerfile',
+    )
   })
 
   it('replica_create passes ownImage through and mentions the image build', async () => {
@@ -496,7 +543,7 @@ describe('tool handlers', () => {
       (x) => x.name === 'devdock_replica_create',
     )
     const out = await t?.handler({ repo: 'svc-a', branch: 'feature-x', ownImage: true })
-    expect(replicaCreate).toHaveBeenCalledWith('svc-a', 'feature-x', true, undefined)
+    expect(replicaCreate).toHaveBeenCalledWith('svc-a', 'feature-x', true, undefined, undefined)
     expect(out).toContain('building its own image')
     expect(out).toContain('operationId=build-123')
   })
@@ -509,6 +556,32 @@ describe('tool handlers', () => {
     expect(out).toContain('age=1d2h')
     expect(out).toContain('url=/svc-a-r1/')
     expect(out).not.toContain('pending')
+  })
+
+  it('starts isolated tests and pages their output without advancing past a split Unicode character', async () => {
+    const startTest = vi.fn(fakeClient().startTest)
+    const unfinished = Buffer.from('begin 😀').subarray(0, 8)
+    const testOutput = vi.fn(async () => ({
+      data: unfinished.toString('base64'),
+      nextOffset: unfinished.length,
+      eof: false,
+    }))
+    const tools = allTools(fakeClient({ startTest, testOutput }))
+    const start = tools.find(({ name }) => name === 'devdock_test')
+    const result = tools.find(({ name }) => name === 'devdock_test_result')
+    await start?.handler({ repo: 'svc-a', ref: 'feature', profile: 'php-8.5' })
+    expect(startTest).toHaveBeenCalledWith(
+      'svc-a',
+      expect.objectContaining({ ref: 'feature', profile: 'php-8.5' }),
+    )
+    const output = await result?.handler({ run: 'test-run', stream: 'stderr', offset: 0 })
+    expect(testOutput).toHaveBeenCalledWith('test-run', 'stderr', 0)
+    expect(JSON.parse(output ?? '')).toMatchObject({
+      exitCode: 7,
+      output: 'begin ',
+      nextOffset: 6,
+      eof: false,
+    })
   })
 
   it('replica_delete passes the id through', async () => {
@@ -530,5 +603,17 @@ describe('tool handlers', () => {
     expect(await tool('devdock_set_startup').handler({ repo: 'svc-a', command: '' })).toBe(
       'startup command cleared for svc-a',
     )
+  })
+
+  it('keeps runtime MCP sources free of @devdock/core imports and in sync with PHP test profiles', () => {
+    expect(MCP_PHP_TEST_PROFILES).toEqual(PHP_TEST_PROFILES)
+    const srcDir = fileURLToPath(new URL('.', import.meta.url))
+    for (const file of readdirSync(srcDir)) {
+      if (!file.endsWith('.ts') || file.endsWith('.test.ts')) continue
+      const text = readFileSync(new URL(file, import.meta.url), 'utf8')
+      expect(text, `${file} must use import type for @devdock/core`).not.toMatch(
+        /^import\s+(?!type\b)(?:(?!\bfrom\b)[\s\S])*?\bfrom\s+['"]@devdock\/core['"]/m,
+      )
+    }
   })
 })

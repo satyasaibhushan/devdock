@@ -8,16 +8,31 @@ import { basename, dirname, join } from 'node:path'
 import { AuthManager, type AuthState } from './auth.js'
 import { type AwsCredential, AwsCreds } from './awsCreds.js'
 import { CrashWatch } from './crashWatch.js'
+import { type DaemonBuild, daemonVersion } from './daemonVersion.js'
 import { environmentWarning } from './environmentWarning.js'
-import { type RunResult, run, runStream, spawnStream } from './exec.js'
+import { type RunOptions, type RunResult, run, runStream, spawnStream } from './exec.js'
+import { clusterIPService, helmReleaseNames } from './helmRelease.js'
 import { type LifecycleAction, lifecyclePlan } from './lifecycle.js'
-import { decodeCursor, encodeCursor, readFileSlice } from './logQuery.js'
+import { decodeCursor, encodeCursor, readFileSlice, scanFileLines } from './logQuery.js'
 import { LogHub, LogTailer, type SpawnFn, cleanLine } from './logTailer.js'
 import { type Operation, type OperationStage, Operations } from './operations.js'
 import { DeploymentOwnership } from './ownership.js'
+import {
+  latestTermination,
+  rssContainer,
+  terminationEvent,
+  topProcessRss,
+} from './podDiagnostics.js'
 import { PtyBroker } from './ptyBroker.js'
-import { type ClusterCache, Reconciler, newClusterCache } from './reconciler.js'
+import {
+  type ClusterCache,
+  Reconciler,
+  matchesWorkloadName,
+  newClusterCache,
+} from './reconciler.js'
 import { duplicateRepoWarning, parseDevspaceConfig, scanRepos, sessionName } from './registry.js'
+import { replicaImageWarnings } from './replicaImage.js'
+import { ReplicaRoutes, publicRoute } from './replicaRoutes.js'
 import {
   aliasIngressManifest,
   copyReplicaEnv,
@@ -41,13 +56,24 @@ import {
   devSessionPods,
   devSessionReady,
   initialSyncDone,
-  shellOpened,
+  shellPod,
+  shellPromptReady,
   startProgress,
 } from './startProgress.js'
-import { type ReplicaRecord, StateStore } from './stateStore.js'
+import { type ReplicaInfo, type ReplicaRecord, StateStore } from './stateStore.js'
 import { type SessionState, type StreamRunner, Supervisor, verbLabel } from './supervisor.js'
 import { type RunOutcome, type TermInfo, type TermKind, TermRegistry } from './termRegistry.js'
-import type { PodInfo, Repo, RepoState, RepoStatus, TermMode } from './types.js'
+import { type TestRunOptions, TestRuns } from './testRuns.js'
+import type {
+  DeploymentInfo,
+  PodInfo,
+  Repo,
+  RepoState,
+  RepoStatus,
+  TermMode,
+  WorkloadDiagnostics,
+  WorkloadState,
+} from './types.js'
 import { WAIT_STATUSES, WaitCrashTracker, waitBlocked } from './wait.js'
 import {
   type CheckResult,
@@ -58,6 +84,7 @@ import {
 } from './workflow.js'
 import {
   canReusePullSecret,
+  guidelinesTemplate,
   markPullSecretRefreshed,
   usesGuidelinesServiceIngress,
 } from './workloadConfig.js'
@@ -75,6 +102,7 @@ export interface ServiceOptions {
   stateFile?: string
   reconcileMs?: number
   instanceId?: string
+  daemonBuild?: DaemonBuild
 }
 
 /** Grace after DevSpace reports the shell open before sending the startup
@@ -87,6 +115,7 @@ const STARTUP_NO_SYNC_GRACE_MS = 30_000
  *  before the session is retired as stale. A single empty/failed kubectl read
  *  must never retire a healthy session. */
 const STALE_NO_POD_SESSION_MS = 30 * 60 * 1000
+const EMPTY_DEV_ROLLOUT_MS = 5 * 60 * 1000
 /** Auto-reconnect pacing for a dead dev session whose pod still runs: at most
  *  one attempt per cooldown, giving up after the cap until the workload holds
  *  RUNNING_MANAGED for RECONNECT_RESET_MS (or a manual stop/clear intervenes),
@@ -189,6 +218,7 @@ export interface WaitResult {
   /** The workload's status at resolution time. */
   status?: RepoStatus
   elapsedMs: number
+  diagnostics?: WorkloadDiagnostics
   /** Where log-watching stopped — pass to the next wait/logs call. */
   cursor?: string
 }
@@ -220,11 +250,7 @@ export interface ServiceDeps {
   supervisor?: Supervisor
   reconciler?: Reconciler
   broker?: PtyBroker
-  runner?: (
-    cmd: string,
-    args: string[],
-    opts?: { cwd?: string; timeoutMs?: number; maxOutputBytes?: number },
-  ) => Promise<RunResult>
+  runner?: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>
   /** Spawner for streaming children (kubectl logs -f, tail -F). Tests inject a fake. */
   streamSpawner?: SpawnFn
   /** Kubernetes OIDC login owner — injectable so tests can pin auth phases. */
@@ -233,9 +259,15 @@ export interface ServiceDeps {
   awsCreds?: AwsCreds
 }
 
+/** Whether a release is named after the replica, as creation requires. */
+function isReplicaRelease(release: string, replicaId: string): boolean {
+  return release === replicaId || release.startsWith(`${replicaId}-`)
+}
+
 export class Service {
   readonly events = new EventEmitter()
-  private readonly opts: Required<Omit<ServiceOptions, 'instanceId'>>
+  private readonly opts: Required<Omit<ServiceOptions, 'instanceId' | 'daemonBuild'>>
+  private readonly daemonBuild?: DaemonBuild
   private readonly ownership?: DeploymentOwnership
   private readonly instanceId?: string
   private readonly replicaInstanceSuffix: string
@@ -272,17 +304,33 @@ export class Service {
    *  timer counts the *condition's* duration, not the session's age. Reset by
    *  any pass that sees pods or couldn't see the cluster at all. */
   private readonly noPodsSince = new Map<string, number>()
+  private readonly emptyDevRollouts = new Map<
+    string,
+    { target: string; since: number; attempted: boolean }
+  >()
   /** Auto-reconnect bookkeeping for dead sessions whose pod still runs. */
   private readonly reconnects = new Map<string, { attempts: number; lastAt: number }>()
   private readonly pausedSessions = new Set<string>()
   private readonly sessionGenerations = new Map<string, number>()
+  private readonly initialSyncState = new Map<
+    string,
+    { generation: number; offset: number; synced: boolean }
+  >()
   private readonly readyPodGenerations = new Map<string, string>()
+  /** Effective release names are stable for a running DevSpace session. */
+  private readonly sessionHelmReleases = new Map<string, { target: string; names: string[] }>()
   /** Node of each workload's most recent DevSpace pod (in-memory). */
   private readonly lastDevNodes = new Map<string, string>()
+  private readonly lastPodNodes = new Map<string, { namespace?: string; node: string }>()
   /** When a pending startup command first saw its session pods ready. */
+  private readonly startingPods = new Set<string>()
   private readonly startupReadySince = new Map<string, number>()
   /** Fast re-checks for a pending startup between the 5s reconcile ticks. */
   private readonly shellWatches = new Map<string, NodeJS.Timeout>()
+  private readonly creatingReplicas = new Set<string>()
+  private readonly deletingReplicas = new Map<string, Promise<void>>()
+  private readonly replicaRoutes: ReplicaRoutes
+  readonly testRuns: TestRuns
   private readonly replicaRequests = new Map<string, Promise<ReplicaRecord>>()
   private timer?: NodeJS.Timeout
   private reconcilePass?: Promise<RepoState[]>
@@ -305,6 +353,7 @@ export class Service {
   private readonly pendingTermOpens = new Map<string, Promise<TermInfo>>()
 
   constructor(opts: ServiceOptions = {}, deps: ServiceDeps = {}) {
+    this.daemonBuild = opts.daemonBuild
     this.replicaInstanceSuffix = opts.instanceId ? `-${opts.instanceId.slice(0, 8)}` : ''
     this.opts = {
       roots: opts.roots ?? [],
@@ -355,7 +404,7 @@ export class Service {
     this.kubectl = gatedRunner
     this.instanceId = opts.instanceId
     if (opts.instanceId) this.ownership = new DeploymentOwnership(opts.instanceId, gatedRunner)
-    this.supervisor = deps.supervisor ?? new Supervisor(gatedRunner, streamRunner)
+    this.supervisor = deps.supervisor ?? new Supervisor(gatedRunner, streamRunner, this.awsCreds)
     this.reconciler = deps.reconciler ?? new Reconciler(gatedRunner)
     this.broker = deps.broker ?? new PtyBroker()
     // The service's own kubectl uses are `kubectl config …` (local, no API
@@ -363,6 +412,8 @@ export class Service {
     this.runner = baseRunner
     this.streamSpawner = deps.streamSpawner ?? spawnStream
     this.store = new StateStore(this.opts.stateFile)
+    this.replicaRoutes = new ReplicaRoutes(this.store, this.kubectl)
+    this.testRuns = new TestRuns(`${this.opts.stateFile}.tests`, this.runner)
     this.operations = new Operations(`${this.opts.stateFile}.operations`)
     this.sandboxes = new Sandboxes({
       store: this.store,
@@ -371,7 +422,11 @@ export class Service {
       kubectl: this.kubectl,
       supervisor: this.supervisor,
       instanceId: opts.instanceId ?? '',
-      repos: () => [...this.repos.values()],
+      repos: (id) => {
+        if (id) this.discoverOnMiss(id)
+        else this.discoverNewRepos()
+        return this.listRepos()
+      },
       namespace: () => this.contextNamespace(),
       emit: (sandbox) => this.events.emit('sandbox', sandbox),
       authorize: async (id, build = true) => {
@@ -769,26 +824,24 @@ export class Service {
     })
   }
 
-  /** Discovery otherwise runs only at startup, so a checkout cloned later would
-   *  read as unknown until restart. On a miss, scan the roots and adopt just
-   *  that repo: a full rescan would swap the map under a running reconcile. */
-  private discoverOnMiss(id: string): Repo | undefined {
-    const known = this.repos.get(id)
-    if (known) return known
-    const replicas = this.store.listReplicas()
-    // A replica record owns its id even when its checkout is missing.
-    if (replicas.some((rec) => rec.id === id)) return undefined
-    // The scan is synchronous; a caller polling a stale id must not block the loop on every call.
+  /** Discover new checkouts without replacing entries a running reconcile uses. */
+  private discoverNewRepos(): void {
     const now = Date.now()
-    if (now - this.missScanAt < MISS_SCAN_INTERVAL_MS) return undefined
+    if (now - this.missScanAt < MISS_SCAN_INTERVAL_MS) return
     this.missScanAt = now
-    const found = this.scanRoots(replicas, (warning) => console.warn(warning)).find(
-      (r) => r.id === id,
+    const replicas = this.store.listReplicas()
+    const reserved = new Set(replicas.map((rec) => rec.id))
+    const found = this.scanRoots(replicas, (warning) => console.warn(warning)).filter(
+      (repo) => !this.repos.has(repo.id) && !reserved.has(repo.id),
     )
-    if (!found) return undefined
-    this.store.rememberRepoPaths([found])
-    this.repos.set(id, found)
-    return found
+    if (!found.length) return
+    this.store.rememberRepoPaths(found)
+    for (const repo of found) this.repos.set(repo.id, repo)
+  }
+
+  private discoverOnMiss(id: string): Repo | undefined {
+    if (!this.repos.has(id)) this.discoverNewRepos()
+    return this.repos.get(id)
   }
 
   /** `get`, but a repo cloned since startup is discovered and reconciled once
@@ -800,15 +853,117 @@ export class Service {
     return this.reconcileOne(id)
   }
 
+  async status(id: string): Promise<RepoState | undefined> {
+    const state = await this.lookupWithRoutes(id)
+    if (!state) return
+    const [daemon, workloads] = await Promise.all([
+      this.versionInfo(),
+      Promise.all(
+        state.workloads.map(async (workload) => {
+          const { repo, key } = this.scoped(id, workload.type || undefined)
+          const diagnostics = await this.workloadDiagnostics(repo, key, workload)
+          return diagnostics ? { ...workload, diagnostics } : workload
+        }),
+      ),
+    ])
+    return { ...state, workloads, ...(daemon ? { daemon } : {}) }
+  }
+
+  private async workloadDiagnostics(
+    repo: Repo,
+    key: string,
+    ws: WorkloadState,
+  ): Promise<WorkloadDiagnostics | undefined> {
+    if (ws.unreachable) return
+    const remembered = this.lastPodNodes.get(key)
+    const active = ws.hasSession || ws.sessionDead || ws.deployments.some((d) => d.replicas > 0)
+    const lost = ws.pods.length === 0 && (active || !!ws.lastTermination || !!remembered)
+    const unhealthy = ws.status === 'CRASHED' || ws.pods.some((pod) => !pod.ready)
+    if (!lost && !unhealthy && !ws.schedulingFailure) return
+
+    const target = ws.pods.find((pod) => pod.phase === 'Running' && rssContainer(pod))
+    const container = target && rssContainer(target)
+    const incidentNode = ws.pods.find((pod) => pod.name === ws.lastTermination?.pod)?.node
+    const node =
+      ws.lastTermination?.node ??
+      incidentNode ??
+      target?.node ??
+      ws.pods.find((pod) => pod.node)?.node ??
+      (remembered?.namespace === repo.namespace ? remembered?.node : undefined)
+    const ns = repo.namespace ? ['-n', repo.namespace] : []
+    const query = (args: string[]) =>
+      this.kubectl('kubectl', args, { timeoutMs: 3_000, maxOutputBytes: 256 * 1024 }).catch(
+        () => undefined,
+      )
+    const [events, memory, rss] = await Promise.all([
+      query(['get', 'events', ...ns, '--field-selector', 'involvedObject.kind=Pod', '-o', 'json']),
+      node
+        ? query(['get', 'node', node, '-o', 'jsonpath={.status.allocatable.memory}'])
+        : undefined,
+      target && container
+        ? query([
+            'exec',
+            ...ns,
+            target.name,
+            '-c',
+            container,
+            '--',
+            'sh',
+            '-c',
+            "if command -v grep >/dev/null; then grep -h -E '^(Name|Pid|VmRSS):' /proc/[0-9]*/status 2>/dev/null; else cat /proc/[0-9]*/status 2>/dev/null; fi",
+          ])
+        : undefined,
+    ])
+    let lastTermination = ws.lastTermination
+    if (events?.code === 0) {
+      try {
+        const items = (JSON.parse(events.stdout) as { items?: unknown[] }).items
+        const known = this.knownClusterNames()
+        const event = terminationEvent(items ?? [], (name) =>
+          matchesWorkloadName(name, repo.name, known),
+        )
+        // A live pod's status is better evidence than a historical event of unknown age.
+        lastTermination = lastTermination ?? event
+      } catch {
+        // Diagnostic reads are best-effort.
+      }
+    }
+    const top = rss?.stdout ? topProcessRss(rss.stdout) : []
+    const nodeAllocatableMemory = memory?.code === 0 ? memory.stdout.trim() : undefined
+    const diagnostics: WorkloadDiagnostics = {
+      ...(lastTermination ? { lastTermination } : {}),
+      ...(ws.schedulingFailure ? { schedulingFailure: ws.schedulingFailure } : {}),
+      ...(node ? { node } : {}),
+      ...(nodeAllocatableMemory ? { nodeAllocatableMemory } : {}),
+      ...(top.length && target && container
+        ? { processRss: { pod: target.name, container, top } }
+        : {}),
+    }
+    if (Object.keys(diagnostics).length) return diagnostics
+  }
+
+  async versionInfo() {
+    if (this.daemonBuild) return daemonVersion(this.daemonBuild, this.runner)
+  }
+
   listRepos(): Repo[] {
     return [...this.repos.values()]
   }
 
   list(): RepoState[] {
-    return [...this.states.values()]
+    return [...this.states.values()].map((state) => this.withReplicaRoutes(state))
   }
 
   async listWithOwnership() {
+    this.discoverNewRepos()
+    const missing = this.listRepos().filter((repo) => !this.states.has(repo.id))
+    if (missing.length) {
+      const sessions = await this.supervisor.sessionStates()
+      const cache = newClusterCache()
+      for (const repo of missing) {
+        if (!this.states.has(repo.id)) await this.reconcileOne(repo.id, cache, sessions)
+      }
+    }
     const namespace = (await this.contextNamespace()) || 'default'
     return Promise.all(
       this.list().map(async (state) => {
@@ -835,7 +990,20 @@ export class Service {
   }
 
   get(id: string): RepoState | undefined {
-    return this.states.get(id)
+    const state = this.states.get(id)
+    return state && this.withReplicaRoutes(state)
+  }
+
+  private withReplicaRoutes(state: RepoState): RepoState {
+    const routes = this.store
+      .listReplicas()
+      .flatMap(({ id, parentId, route }) =>
+        route &&
+        (state.repo.id === id || (state.repo.id === parentId && route.state !== 'released'))
+          ? [publicRoute(id, route)]
+          : [],
+      )
+    return routes.length ? { ...state, replicaRoutes: routes } : state
   }
 
   health(): { ok: boolean; state: { ok: boolean; error?: string }; warnings: string[] } {
@@ -965,13 +1133,25 @@ export class Service {
    *  happens only when that token is gone/expired, and single-flight even then. */
   private async ensureAwsCreds(key: string): Promise<RunResult | null> {
     const operationId = this.lifecycleOperations.get(key)
+    const operationActive = () =>
+      operationId !== undefined && this.operations.get(operationId).state === 'active'
+    // A tracked operation waits for a sign-in that is already open and shows it
+    // as its stage. A direct verb has nowhere to show the wait, so it returns.
+    const pending = operationActive() ? undefined : this.awsCreds.status()
+    if (pending?.state === 'pending') {
+      return {
+        code: 1,
+        stdout: '',
+        stderr: ['aws auth: sign-in pending', pending.loginUrl].filter(Boolean).join('\n'),
+      }
+    }
     const quiet = !this.awsCreds.configured() || this.awsCreds.fresh()
     const hub = this.hubFor(key)
     if (!quiet) hub.push('! AWS credential being refreshed')
     const r = await this.awsCreds.warm(() => {
       const message = 'Waiting for AWS sign-in. Open the sign-in URL from devdock_auth_status.'
       hub.push(`! ${message}`)
-      if (operationId && this.operations.get(operationId).state === 'active') {
+      if (operationId && operationActive()) {
         this.operations.update(operationId, { stage: 'waiting-for-aws-sign-in' }, message)
       }
     })
@@ -981,7 +1161,8 @@ export class Service {
     }
     const detail = r.message ?? 'aws login required'
     hub.push(`✗ ${detail}`)
-    return { code: 1, stdout: '', stderr: `aws auth: ${detail}` }
+    const url = this.awsCreds.status().loginUrl
+    return { code: 1, stdout: '', stderr: [`aws auth: ${detail}`, url].filter(Boolean).join('\n') }
   }
 
   async start(id: string, workload?: string, automatic = false): Promise<RunResult> {
@@ -1025,6 +1206,7 @@ export class Service {
     writeFileSync(pipeFile, '') // fresh run, fresh file — old output doesn't linger
     this.logGens.set(key, (this.logGens.get(key) ?? 0) + 1) // invalidate old f: cursors
     hub.push(`$ ${verbLabel(repo, 'dev')}`)
+    this.sessionHelmReleases.delete(key)
     const r = await this.supervisor.start(
       { ...repo, preferNodes: this.imageNodes(id, workload) },
       pipeFile,
@@ -1047,7 +1229,12 @@ export class Service {
       // Queued in the store: the ready-wait spans the whole deploy (minutes),
       // and a daemon restart in that window must not eat the command.
       const startup = this.store.getStartup(id, startupPodType(base, type))
-      if (startup) this.store.setPendingStartup(key, startup)
+      const previousPod = this.store.getStartupPod(key)
+      if (automatic && previousPod) {
+        // The new tmux log starts at byte zero. Its shell can reattach to the
+        // same container and screen session, where startup already ran.
+        this.store.setStartupPod(key, { ...previousPod, shellOffset: 0 })
+      } else if (startup) this.store.setPendingStartup(key, startup)
     } else {
       for (const line of nonEmptyLines(r.stderr)) hub.push(line)
       hub.push(`✗ devspace dev failed to start (exit ${r.code})`)
@@ -1106,7 +1293,7 @@ export class Service {
 
   /** Stop synchronization and forwarding only. Keep Kubernetes workloads and ownership. */
   async stopSession(id: string, workload?: string): Promise<RunResult> {
-    const { repo, key } = this.scoped(id, workload)
+    const { repo, key, type } = this.scoped(id, workload)
     const activeOperation = this.operations.active(id, this.scoped(id, workload).type ?? '')
     if (activeOperation && ['deploying', 'stopping'].includes(activeOperation.stage))
       return {
@@ -1114,6 +1301,7 @@ export class Service {
         stdout: '',
         stderr: 'Wait for deployment changes to finish before stopping the session',
       }
+    await this.releaseRouteForWorkload(id, type)
     this.recordLifecycle(id, workload)
     await this.claimOwnership(repo)
     if (activeOperation)
@@ -1126,6 +1314,7 @@ export class Service {
     this.sessionGenerations.set(key, (this.sessionGenerations.get(key) ?? 0) + 1)
     this.reconnects.delete(key)
     this.noPodsSince.delete(key)
+    this.emptyDevRollouts.delete(key)
     this.store.setPendingStartup(key, undefined)
     const result = await this.supervisor.stopSession(repo)
     if (result.code !== 0) return result
@@ -1139,33 +1328,124 @@ export class Service {
   }
 
   async stop(id: string, workload?: string): Promise<RunResult> {
-    const { repo, key } = this.scoped(id, workload)
+    const { repo: scoped, key, type: scopedType } = this.scoped(id, workload)
     this.operationStage(id, workload, 'stopping')
     const denied = await this.ensureAuth(key)
     if (denied) return denied
-    await this.claimOwnership(repo)
+    await this.releaseRouteForWorkload(id, scopedType)
+    const namespace = scoped.namespace || (await this.contextNamespace()) || 'default'
+    const repo = { ...scoped, namespace }
+    const sessions = await this.supervisor.sessionStates()
+    // A replica's recorded releases were proven its own at creation, so no
+    // other checkout (whose config may not even resolve) can share them.
+    const recorded = this.store.getReplica(id)?.releases
+    const shared = recorded?.every((release) => isReplicaRelease(release, id))
+      ? undefined
+      : await this.sharedRelease(
+          key,
+          namespace,
+          sessions,
+          async () => {
+            const names = await this.releaseNames(repo)
+            const type = repo.varDefaults?.WORKLOAD_TYPE ?? repo.workloadType
+            // The non-api fallback also uninstalls the release named after the project.
+            return type && type !== 'api' ? [...names, repo.name] : names
+          },
+          repo.name,
+        )
+    if (!shared) await this.claimOwnership(repo)
+    this.pausedSessions.add(key)
+    this.sessionGenerations.set(key, (this.sessionGenerations.get(key) ?? 0) + 1)
     this.recordLifecycle(id, workload)
     this.noPodsSince.delete(key)
+    this.emptyDevRollouts.delete(key)
     this.reconnects.delete(key)
     this.tailers.get(key)?.stop()
     this.tailers.delete(key)
-    const r = await this.narrate(key, verbLabel(repo, 'purge'), (onLine) =>
-      this.supervisor.kill(repo, onLine),
-    )
-    if (r.code === 0) {
-      await this.uninstallLeftoverRelease(repo, key)
-      // Nothing of this workload runs any more, so any instance may deploy it next.
-      await this.releaseOwnership(repo).catch((error: unknown) =>
-        this.hubFor(key).push(
-          `! ownership kept: ${error instanceof Error ? error.message : String(error)}`,
-        ),
+    let r: RunResult
+    if (shared) {
+      const message = `Skipping purge of Helm release ${shared.release} in ${namespace}: ${shared.workload} is active or holds its deployment claim.`
+      this.hubFor(key).push(message)
+      const ours = !(await this.claimedElsewhere(repo))
+      if (!shared.sameProject && ours && sessions.has(repo.session)) {
+        // DevSpace resets pods recorded for this project without running the purge pipeline.
+        r = await this.narrate(key, verbLabel(repo, 'reset pods'), (onLine) =>
+          this.supervisor.clear(repo, onLine),
+        )
+      } else {
+        // Worktrees of one project can share both the replacement pod and its lock.
+        await this.supervisor.abandonSession(repo)
+        r = { code: 0, stdout: message, stderr: '' }
+      }
+    } else {
+      r = await this.narrate(key, verbLabel(repo, 'purge'), (onLine) =>
+        this.supervisor.kill(repo, onLine),
       )
+      if (r.code === 0) {
+        await this.uninstallLeftoverRelease(repo, key)
+        // Nothing of this workload runs any more, so any instance may deploy it next.
+        await this.releaseOwnership(repo).catch((error: unknown) =>
+          this.hubFor(key).push(
+            `! ownership kept: ${error instanceof Error ? error.message : String(error)}`,
+          ),
+        )
+      }
     }
     this.piped.delete(key)
     this.store.setSessionNamespace(key, undefined) // session gone → pin released
     this.store.setPendingStartup(key, undefined) // canceled start must not fire later
     await this.reconcileOne(id)
     return r
+  }
+
+  private async releaseNames(repo: Repo): Promise<string[]> {
+    const printed = await this.supervisor.print(repo)
+    if (printed.code !== 0)
+      throw new Error(
+        `Cannot resolve Helm releases for ${repo.id}: ${printed.stderr.trim() || printed.code}`,
+      )
+    const names = helmReleaseNames(printed.stdout)
+    return names.length ? names : [repo.name]
+  }
+
+  private async sharedRelease(
+    key: string,
+    namespace: string,
+    sessions: Map<string, SessionState>,
+    releaseNames: () => Promise<string[]>,
+    project?: string,
+  ): Promise<{ release: string; workload: string; sameProject: boolean } | undefined> {
+    const candidates = []
+    for (const [id, base] of this.repos) {
+      if (id === key) continue
+      for (const type of workloadTypes(base)) {
+        const candidateKey = workloadKey(id, type)
+        if (candidateKey === key) continue
+        const candidate = this.pinned(scopeRepo(base, type), candidateKey)
+        if ((candidate.namespace || namespace) !== namespace) continue
+        candidates.push({ candidate, candidateKey })
+      }
+    }
+    if (!candidates.length) return
+    const owners = await this.ownership?.owners(namespace, true)
+    const active = candidates.filter(({ candidate }) => {
+      const session = sessions.get(candidate.session)
+      const holder = owners?.[candidate.name]
+      // Our claim is keyed by project name, so aliases with the same name
+      // can only be distinguished by their local session.
+      return (
+        (session && !session.dead) ||
+        (holder && !(candidate.name === project && holder === this.instanceId))
+      )
+    })
+    if (!active.length) return
+    const releases = await releaseNames()
+    const sameProject = active.some(({ candidate }) => candidate.name === project)
+    for (const { candidate, candidateKey } of active) {
+      const names = await this.releaseNames({ ...candidate, namespace })
+      const release = names.find((name) => releases.includes(name))
+      if (release) return { release, workload: candidateKey, sameProject }
+    }
   }
 
   /** The shared purge pipeline removes a non-api workload with
@@ -1206,11 +1486,13 @@ export class Service {
   /** Drop the dev session and its replaced pod, restoring the deployment as
    *  deployed (`devspace reset pods`). No purge: the Ingress is not rewritten. */
   private async resetSession(id: string, workload?: string): Promise<RunResult> {
-    const { repo, key } = this.scoped(id, workload)
+    const { repo, key, type } = this.scoped(id, workload)
     const denied = await this.ensureAuth(key)
     if (denied) return denied
+    await this.releaseRouteForWorkload(id, type)
     await this.claimOwnership(repo)
     this.noPodsSince.delete(key)
+    this.emptyDevRollouts.delete(key)
     this.reconnects.delete(key)
     this.tailers.get(key)?.stop()
     this.tailers.delete(key)
@@ -1418,10 +1700,36 @@ export class Service {
     )
   }
 
+  startTest(id: string, options: TestRunOptions) {
+    return this.testRuns.start(this.repoOrThrow(id), options)
+  }
+
   // ---- replicas: ephemeral branch-pinned parallel deployments (spec: replicas) ----
 
-  listReplicas(): ReplicaRecord[] {
-    return this.store.listReplicas()
+  listReplicas(): ReplicaInfo[] {
+    return this.store.listReplicas().map(publicReplica)
+  }
+
+  async lookupWithRoutes(id: string): Promise<RepoState | undefined> {
+    const state = await this.lookup(id)
+    if (!state || state.repo.parentId) return state
+    try {
+      const { repo, type } = this.scoped(id)
+      const route = await this.replicaRoutes.status(
+        {
+          context: await this.currentContext(),
+          namespace: repo.namespace || (await this.contextNamespace()) || 'default',
+          service: repo.name,
+        },
+        type ?? '',
+      )
+      if (route && !state.replicaRoutes?.some(({ owner }) => owner === route.owner)) {
+        return { ...state, replicaRoutes: [route] }
+      }
+    } catch {
+      // Preserve locally known route state when the cluster is unavailable.
+    }
+    return state
   }
 
   /** Local branches of a repo's checkout, most recently committed first — the
@@ -1459,25 +1767,33 @@ export class Service {
   async createReplica(
     parentId: string,
     branch: string,
-    opts: { ownImage?: boolean; requestId?: string } = {},
+    opts: { ownImage?: boolean; requestId?: string; route?: boolean } = {},
+  ): Promise<ReplicaInfo> {
+    return publicReplica(await this.requestReplica(parentId, branch, opts))
+  }
+
+  private async requestReplica(
+    parentId: string,
+    branch: string,
+    opts: { ownImage?: boolean; requestId?: string; route?: boolean } = {},
   ): Promise<ReplicaRecord> {
     const requestId = opts.requestId
     if (requestId === undefined) return this.createReplicaOnce(parentId, branch, opts)
     if (typeof requestId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(requestId))
       throw new Error('invalid replica request id')
     const key = `${parentId}:${requestId}`
-    const existing = this.store
-      .listReplicas()
-      .find((record) => record.parentId === parentId && record.requestId === requestId)
-    if (existing) {
-      if (existing.branch !== branch.trim() || !!existing.ownImage !== !!opts.ownImage)
-        throw new Error('replica request id already belongs to different options')
-      return existing
-    }
-    const active = this.replicaRequests.get(key)
-    if (active) {
-      const record = await active
-      if (record.branch !== branch.trim() || !!record.ownImage !== !!opts.ownImage)
+    const prior =
+      this.replicaRequests.get(key) ??
+      this.store
+        .listReplicas()
+        .find((record) => record.parentId === parentId && record.requestId === requestId)
+    if (prior) {
+      const record = await prior
+      if (
+        record.branch !== branch.trim() ||
+        !!record.ownImage !== !!opts.ownImage ||
+        !!record.route !== !!opts.route
+      )
         throw new Error('replica request id already belongs to different options')
       return record
     }
@@ -1493,7 +1809,7 @@ export class Service {
   private async createReplicaOnce(
     parentId: string,
     branch: string,
-    opts: { ownImage?: boolean; requestId?: string },
+    opts: { ownImage?: boolean; requestId?: string; route?: boolean },
   ): Promise<ReplicaRecord> {
     const parent = this.repoOrThrow(parentId)
     if (parent.parentId) throw new Error('cannot create a replica of a replica')
@@ -1529,6 +1845,8 @@ export class Service {
       `${parentId}${this.replicaInstanceSuffix}`,
       (cand) =>
         this.repos.has(cand) ||
+        this.creatingReplicas.has(cand) ||
+        this.deletingReplicas.has(cand) ||
         !!this.store.getReplica(cand) ||
         existsSync(replicaCheckoutPath(parent.path, cand)) ||
         existsSync(join(legacyReplicasDir, cand)),
@@ -1537,19 +1855,22 @@ export class Service {
     // --detach: no branch is checked out twice (git forbids that) and the
     // worktree can't accumulate commits — replicas are strictly read-only
     // snapshots of the branch's tip at creation time.
-    const added = await this.runner('git', [
-      '-C',
-      parent.path,
-      'worktree',
-      'add',
-      '--detach',
-      wt,
-      trimmedBranch,
-    ])
-    if (added.code !== 0) {
-      throw new Error(added.stderr.trim() || `git worktree add exited ${added.code}`)
-    }
+    this.creatingReplicas.add(id)
+    let worktreeAdded = false
     try {
+      const added = await this.runner('git', [
+        '-C',
+        parent.path,
+        'worktree',
+        'add',
+        '--detach',
+        wt,
+        trimmedBranch,
+      ])
+      if (added.code !== 0) {
+        throw new Error(added.stderr.trim() || `git worktree add exited ${added.code}`)
+      }
+      worktreeAdded = true
       assertParentConfigsUnchanged()
       let namespace = parent.namespace
       if (!namespace) namespace = (await this.contextNamespace()) || undefined
@@ -1564,6 +1885,7 @@ export class Service {
           const type = member.workloadType ?? member.id
           const yaml = readFileSync(member.configPath, 'utf8')
           const generated = generateReplicaConfig(yaml, {
+            useGuidelinesEnv: !!guidelinesTemplate(yaml),
             replicaId: id,
             preserveIngressPath: usesGuidelinesServiceIngress(yaml),
             workloadType: type,
@@ -1591,6 +1913,7 @@ export class Service {
             : `${namespace ?? ''}-${parent.name}-\${WORKLOAD_TYPE}`
         const yaml = readFileSync(parent.configPath, 'utf8')
         const generated = generateReplicaConfig(yaml, {
+          useGuidelinesEnv: !!guidelinesTemplate(yaml),
           replicaId: id,
           preserveIngressPath: usesGuidelinesServiceIngress(yaml),
           imageTag: ownTag ?? parentTag,
@@ -1602,6 +1925,12 @@ export class Service {
         configPaths.push(configPath)
       }
       assertParentConfigsUnchanged()
+      const permissions = await this.runner('chmod', ['-R', 'go+rX', wt])
+      if (permissions.code !== 0)
+        throw new Error(
+          `Cannot make replica checkout readable: ${permissions.stderr.trim() || permissions.code}`,
+        )
+      // After the chmod: the env file holds secrets and stays owner-only.
       copyReplicaEnv(parent.root ?? parent.path, wt)
       this.store.copyStartup(parentId, id) // inherit `python main.py` etc.
       const record: ReplicaRecord = {
@@ -1617,34 +1946,99 @@ export class Service {
       if (opts.ownImage) record.ownImage = true
       const repo = this.materializeReplica(record)
       if (!repo) throw new Error('generated replica configs failed to parse')
-      const releases = await this.replicaReleaseNames(repo, id)
+      const { configs, releases } = await this.inspectReplica(repo, id)
+      if (!opts.ownImage) {
+        const warnings = new Set(
+          (
+            await Promise.all(
+              configs.map(({ scoped, effective }) =>
+                replicaImageWarnings(scoped, effective, this.runner).catch(() => []),
+              ),
+            )
+          ).flat(),
+        )
+        if (warnings.size) record.warnings = [...warnings]
+      }
       // Remember the verified release names so teardown needs no DevSpace
       // config resolution, even when local env files or worktrees are gone.
       record.releases = releases
       this.store.addReplica(record) // persisted before start — restart-safe
+      if (opts.route) {
+        const type = resolveWorkload(parent)
+        const parentWorkload = this.pinned(scopeRepo(parent, type), workloadKey(parentId, type))
+        const replicaWorkload = scopeRepo(repo, type)
+        const parentNamespace = parentWorkload.namespace || namespace || 'default'
+        if (parentNamespace !== (replicaWorkload.namespace || namespace || 'default'))
+          throw new Error('Replica and parent Services must be in the same namespace')
+        await this.replicaRoutes.reserve(id, {
+          context: await this.currentContext(),
+          namespace: parentNamespace,
+          service: parentWorkload.name,
+          replicaService: replicaWorkload.name,
+          workload: type ?? '',
+        })
+      }
       this.repos.set(id, repo)
-      const type = resolveWorkload(repo)
-      const how = opts.ownImage ? 'building image, then deploying' : 'deploying'
-      this.hubFor(id).push(`✓ replica ${id} created from ${trimmedBranch} — ${how}`)
-      const operation = this.queueOperation(
-        id,
-        type,
-        workloadKey(id, type),
-        namespace || 'default',
-        opts.ownImage ? 'build_start' : 'start',
-        'replica_create',
-      )
-      record.operationId = operation.id
-      this.store.updateReplica(id, { operationId: operation.id })
-      return record
+      const created = this.store.getReplica(id) ?? record
+      for (const warning of created.warnings ?? []) this.hubFor(id).push(`! ${warning}`)
+      const action = created.ownImage ? 'building image, then deploying' : 'deploying'
+      this.hubFor(id).push(`✓ replica ${id} created from ${trimmedBranch} — ${action}`)
+      return this.launchReplica(created, resolveWorkload(repo), namespace || 'default')
     } catch (err) {
-      await this.runner('git', ['-C', parent.path, 'worktree', 'remove', '--force', wt]).catch(
-        () => undefined,
-      )
-      this.store.removeReplica(id)
+      await this.releaseReplicaRoute(id).catch(() => undefined)
+      if (worktreeAdded) {
+        await this.runner('git', ['-C', parent.path, 'worktree', 'remove', '--force', wt]).catch(
+          () => undefined,
+        )
+      }
+      const route = this.store.getReplica(id)?.route
+      if (!route || route.state === 'released') this.store.removeReplica(id)
       this.store.clearStartup(id)
       this.repos.delete(id)
       throw err
+    } finally {
+      this.creatingReplicas.delete(id)
+    }
+  }
+
+  private launchReplica(
+    record: ReplicaRecord,
+    type: string | undefined,
+    namespace: string,
+  ): ReplicaRecord {
+    const { id, route } = record
+    const operation = this.queueOperation(
+      id,
+      type,
+      workloadKey(id, type),
+      namespace,
+      record.ownImage ? 'build_start' : 'start',
+      'replica_create',
+    )
+    this.store.updateReplica(id, { operationId: operation.id })
+    if (route) {
+      void this.operationTasks.get(operation.id)?.then(async () => {
+        // Past `waiting` the session did start, and a reconnect can still
+        // recover it, so only a failed build or start gives the route back.
+        const { state, stage } = this.operations.get(operation.id)
+        if (state === 'failed' && stage !== 'waiting')
+          await this.replicaRoutes.release(id, route).catch(() => undefined)
+      })
+    }
+    return this.store.getReplica(id) ?? { ...record, operationId: operation.id }
+  }
+
+  private async releaseRouteForWorkload(id: string, workload: string | undefined): Promise<void> {
+    if (this.store.getReplica(id)?.route?.workload === (workload ?? '')) {
+      await this.releaseReplicaRoute(id)
+    }
+  }
+
+  async releaseReplicaRoute(id: string): Promise<void> {
+    const record = this.store.getReplica(id)
+    if (!record) throw new Error(`unknown replica: ${id}`)
+    if (record.route && record.route.state !== 'released') {
+      await this.replicaRoutes.release(id, record.route)
     }
   }
 
@@ -1653,7 +2047,11 @@ export class Service {
    *  checks what DevSpace itself resolves (imports, profiles, vars), so a
    *  config shape generation misses fails here instead of syncing over the
    *  parent's checkout. */
-  private async replicaReleaseNames(repo: Repo, id: string): Promise<string[]> {
+  private async inspectReplica(
+    repo: Repo,
+    id: string,
+  ): Promise<{ configs: Array<{ scoped: Repo; effective: string }>; releases: string[] }> {
+    const configs: Array<{ scoped: Repo; effective: string }> = []
     const releases = new Set<string>()
     for (const type of workloadTypes(repo)) {
       const scoped = scopeRepo(repo, type)
@@ -1669,24 +2067,32 @@ export class Service {
           `Refusing replica ${id}: cannot prove ${scoped.name} only targets its own workloads (${inspected.problems.join('; ')}). Make the parent's DevSpace selectors and release names derive from \${DEVSPACE_NAME} or \${WORKLOAD_NAME}.`,
         )
       }
+      configs.push({ scoped, effective: printed.stdout })
       for (const release of inspected.releases) releases.add(release)
     }
-    return releases.size
-      ? [...releases]
-      : [
-          ...new Set([
-            ...workloadTypes(repo).map((type) => scopeRepo(repo, type).name),
-            ...startupPodTypes(repo).map((type) => `${id}-${type}`),
-          ]),
-        ]
+    if (!releases.size) {
+      for (const type of workloadTypes(repo)) releases.add(scopeRepo(repo, type).name)
+      for (const type of startupPodTypes(repo)) releases.add(`${id}-${type}`)
+    }
+    return { configs, releases: [...releases] }
   }
 
   /** Delete a replica: stop its workloads, remove its alias ingress and its
    *  worktree, and purge every trace from the store. Works from stored paths
    *  even when the worktree or parent checkout has already gone. */
   async deleteReplica(id: string): Promise<void> {
+    const pending = this.deletingReplicas.get(id)
+    if (pending) return pending
     const rec = this.store.getReplica(id)
-    if (!rec) throw new Error(`unknown replica: ${id}`)
+    if (!rec || this.creatingReplicas.has(id)) throw new Error(`unknown replica: ${id}`)
+    const deletion = this.deleteReplicaOnce(rec).finally(() => this.deletingReplicas.delete(id))
+    this.deletingReplicas.set(id, deletion)
+    return deletion
+  }
+
+  private async deleteReplicaOnce(rec: ReplicaRecord): Promise<void> {
+    const { id } = rec
+    await this.releaseReplicaRoute(id)
     const repo = this.repos.get(id)
     if (repo) {
       for (const type of workloadTypes(repo)) await this.claimOwnership(scopeRepo(repo, type))
@@ -1726,6 +2132,20 @@ export class Service {
         rec.releases ??
         rec.configPaths.map((cfg) => (dirname(cfg) === rec.path ? id : basename(dirname(cfg))))
       for (const release of releases) {
+        const shared = isReplicaRelease(release, id)
+          ? undefined
+          : await this.sharedRelease(
+              id,
+              rec.namespace,
+              await this.supervisor.sessionStates(),
+              async () => [release],
+            )
+        if (shared) {
+          this.hubFor(id).push(
+            `Skipping uninstall of Helm release ${release} in ${rec.namespace}: ${shared.workload} is active or holds its deployment claim.`,
+          )
+          continue
+        }
         await this.kubectl('helm', ['uninstall', release, '-n', rec.namespace]).catch(
           () => undefined,
         )
@@ -1758,8 +2178,15 @@ export class Service {
     const deleted: string[] = []
     for (const rec of this.store.listReplicas()) {
       if (now - rec.createdAt < REPLICA_TTL_MS) continue
-      await this.deleteReplica(rec.id).catch(() => undefined)
-      deleted.push(rec.id)
+      const current = this.store.getReplica(rec.id)
+      if (current?.createdAt !== rec.createdAt || current.route?.token !== rec.route?.token)
+        continue
+      try {
+        await this.deleteReplica(rec.id)
+        deleted.push(rec.id)
+      } catch {
+        // Keep the record so an unavailable cluster can be retried.
+      }
     }
     for (const repo of this.repos.values()) {
       if (repo.parentId) continue
@@ -1973,6 +2400,9 @@ export class Service {
       this.watchers,
       this.transitions,
       this.noPodsSince,
+      this.emptyDevRollouts,
+      this.lastPodNodes,
+      this.sessionHelmReleases,
       this.reconnects,
       this.pendingTermOpens,
     ] as Map<string, unknown>[]) {
@@ -1982,6 +2412,17 @@ export class Service {
   }
 
   // ---- namespace (the UI face of the user's `kn` alias) ----
+  private async currentContext(): Promise<string> {
+    const result = await this.runner('kubectl', ['config', 'current-context'], {
+      timeoutMs: 10_000,
+    })
+    if (result.code !== 0 || !result.stdout.trim())
+      throw new Error(
+        result.stderr.trim() || 'Cannot determine Kubernetes context for replica route',
+      )
+    return result.stdout.trim()
+  }
+
   /** The kube context's current namespace ('' when unset or unreadable). */
   private async contextNamespace(): Promise<string> {
     const r = await this.runner('kubectl', [
@@ -2028,15 +2469,13 @@ export class Service {
     return this.namespaceInfo()
   }
 
-  /** Run the queued startup command in the dev session after a short grace, so
-   *  the keystrokes land at the in-container shell `devspace dev` opens. */
-  /** The shell opens a couple of seconds after the pod is ready; poll for it
-   *  instead of waiting up to a full reconcile tick. Bounded by the no-sync grace. */
-  private watchShell(id: string, key: string): void {
+  /** Poll faster than reconcile while a new shell is opening. */
+  private watchShell(id: string, key: string, isOpen: () => boolean): void {
     if (this.shellWatches.has(key)) return
+    const deadline = Date.now() + STARTUP_NO_SYNC_GRACE_MS
     const timer = setInterval(() => {
-      if (this.stopped || !this.store.getPendingStartup(key)) return this.stopShellWatch(key)
-      if (this.devShellOpen(key)) {
+      if (this.stopped || Date.now() > deadline) return this.stopShellWatch(key)
+      if (isOpen()) {
         this.stopShellWatch(key)
         void this.reconcileOne(id).catch(() => undefined)
       }
@@ -2050,36 +2489,108 @@ export class Service {
     this.shellWatches.delete(key)
   }
 
-  /** DevSpace opens the session's shell only after the initial sync, so typing
-   *  the startup command earlier lands in deploy output. Configs without a sync
-   *  never log one; give those a fixed grace after their pods are ready. */
-  private devShellOpen(key: string): boolean {
-    const since = this.startupReadySince.get(key) ?? Date.now()
-    this.startupReadySince.set(key, since)
-    if (Date.now() - since >= STARTUP_NO_SYNC_GRACE_MS) return true
-    const path = this.devLogPath(key)
-    const size = existsSync(path) ? statSync(path).size : 0
-    // Only the tail can hold a fresh sync line; the log is truncated per start.
-    const slice = readFileSlice(path, Math.max(0, size - 256 * 1024))
-    return slice !== undefined && shellOpened(slice.lines)
+  private scheduleStartup(
+    scoped: Repo,
+    key: string,
+    command: string,
+    generation: string,
+    openOffset: () => number | undefined,
+    initial: boolean,
+  ): void {
+    const sessionGeneration = this.sessionGenerations.get(key)
+    this.startingPods.add(key)
+    const timer = setTimeout(async () => {
+      try {
+        if (
+          this.stopped ||
+          this.pausedSessions.has(key) ||
+          this.sessionGenerations.get(key) !== sessionGeneration ||
+          this.readyPodGenerations.get(key) !== generation ||
+          (initial && this.store.getPendingStartup(key) !== command)
+        )
+          return
+        const shellOffset = openOffset()
+        if (shellOffset === undefined) return
+        const hub = this.hubFor(key)
+        hub.push(`$ ${command}  (startup)`)
+        const r = await this.supervisor.startup(scoped, command)
+        if (r.code !== 0) {
+          hub.push(`✗ could not send startup command (exit ${r.code})`)
+          return
+        }
+        this.store.setStartupPod(key, { generation, shellOffset })
+        if (initial && this.store.getPendingStartup(key) === command)
+          this.store.setPendingStartup(key, undefined)
+      } catch {
+        this.hubFor(key).push('✗ could not send startup command to the dev session')
+      } finally {
+        this.startingPods.delete(key)
+      }
+    }, STARTUP_RUN_DELAY_MS)
+    timer.unref()
   }
 
-  private scheduleStartup(scoped: Repo, key: string, command: string): void {
-    const sessionGeneration = this.sessionGenerations.get(key)
-    const podGeneration = this.readyPodGenerations.get(key)
-    setTimeout(() => {
-      if (
-        this.pausedSessions.has(key) ||
-        this.sessionGenerations.get(key) !== sessionGeneration ||
-        this.readyPodGenerations.get(key) !== podGeneration
-      )
-        return
-      const hub = this.hubFor(key)
-      hub.push(`$ ${command}  (startup)`)
-      void this.supervisor.exec(scoped, command).then((r) => {
-        if (r.code !== 0) hub.push(`✗ startup command exited ${r.code}`)
+  private reconcileStartup(
+    id: string,
+    key: string,
+    scoped: Repo,
+    pods: PodInfo[],
+    command: string | undefined,
+  ): void {
+    const ready = pods.filter((pod) => pod.ready)
+    const generation = ready.length
+      ? JSON.stringify([
+          scoped.namespace,
+          ready.map((pod) => [pod.name, pod.uid, pod.restartCount]).sort(),
+        ])
+      : undefined
+    if (this.readyPodGenerations.get(key) !== generation) {
+      this.stopShellWatch(key)
+      this.startupReadySince.delete(key)
+    }
+    if (!generation) {
+      this.readyPodGenerations.delete(key)
+      return
+    }
+    this.readyPodGenerations.set(key, generation)
+
+    const pending = this.store.getPendingStartup(key)
+    const last = this.store.getStartupPod(key)
+    if (last?.generation === generation && !pending) return
+    const path = this.devLogPath(key)
+    if (!pending && (!last || !command)) {
+      // Adopt an already-running session without typing into its terminal.
+      this.store.setStartupPod(key, {
+        generation,
+        shellOffset: readFileSlice(path, 0)?.nextOffset ?? 0,
       })
-    }, STARTUP_RUN_DELAY_MS)
+      return
+    }
+
+    const startup = pending ?? command
+    if (!startup || this.startingPods.has(key)) return
+    const since = this.startupReadySince.get(key) ?? Date.now()
+    this.startupReadySince.set(key, since)
+    const openOffset = (): number | undefined => {
+      const output = readFileSlice(path, pending ? 0 : (last?.shellOffset ?? 0), 256 * 1024)
+      if (pending) {
+        if (shellPromptReady(output?.lines ?? []) || Date.now() - since >= STARTUP_NO_SYNC_GRACE_MS)
+          return output?.nextOffset ?? 0
+      } else if (output) {
+        // A ready replacement alone cannot tell us which pod receives tmux
+        // input. Require a new terminal banner naming this ready pod.
+        const attached = shellPod(output.lines)
+        if (ready.some((pod) => pod.name === attached) && shellPromptReady(output.lines))
+          return output.nextOffset
+      }
+      return undefined
+    }
+    const offset = openOffset()
+    if (offset === undefined) this.watchShell(id, key, () => openOffset() !== undefined)
+    else {
+      this.stopShellWatch(key)
+      this.scheduleStartup(scoped, key, startup, generation, openOffset, !!pending)
+    }
   }
 
   // ---- reconciliation (spec §6) ----
@@ -2130,6 +2641,7 @@ export class Service {
         cc,
         type ?? repo.defaultWorkload ?? '',
         sessionDead,
+        session?.createdAt,
       )
 
       // While a multi-step verb (restart) is in flight, force the transient
@@ -2148,7 +2660,31 @@ export class Service {
         if (prev && prev.status !== 'RESTARTING') ws.status = prev.status
       }
 
-      if (!transition && this.shouldRetireNoPodSession(ws, session, key)) {
+      // A Pending pod is already in the scheduler's hands. Only an empty
+      // DevSpace deployment with positive desired replicas needs a new rollout.
+      const recovering = exists && !transition && !ws.unreachable && !this.pausedSessions.has(key)
+      const dev = ws.deployments.find(
+        (deployment) => deployment.name === `${scoped.name}-devspace` && deployment.replicas > 0,
+      )
+      if (recovering && dev && ws.pods.length === 0 && ws.schedulingFailure) {
+        const previous = this.states.get(id)?.workloads.find((w) => w.type === ws.type)
+        if (previous?.schedulingFailure !== ws.schedulingFailure) {
+          const message = `${dev.name} has no pods. FailedScheduling: ${ws.schedulingFailure}`
+          this.hubFor(key).push(`! ${message}`)
+          const op = this.operations.active(id, type ?? '')
+          if (op) this.operations.update(op.id, {}, message)
+        }
+      }
+      await this.recoverEmptyRollout(
+        scoped,
+        key,
+        session,
+        recovering && ws.pods.length === 0 && !dev?.paused && dev?.actualReplicas === 0
+          ? dev
+          : undefined,
+      )
+
+      if (!transition && !dev && this.shouldRetireNoPodSession(ws, session, key)) {
         const target = ws.deployments.length > 0 ? 'DEPLOYED' : 'STOPPED'
         this.hubFor(key).push(
           `! stale dev session retired: no matching pods; reconciled to ${target.toLowerCase()}`,
@@ -2170,6 +2706,13 @@ export class Service {
         // in CRASHED — devspace reattaches to the existing dev pod.
         if (this.scheduleReconnect(id, type, key)) ws.status = 'RESTARTING'
       }
+      if (!hasSession) {
+        this.sessionHelmReleases.delete(key)
+        this.initialSyncState.delete(key)
+      }
+      if (session && ws.status === 'RUNNING_MANAGED' && !ws.unreachable) {
+        await this.repairApiService(scoped, key, session).catch(() => undefined)
+      }
       if (transition) ws.status = transition
 
       // A workload that has run managed for a while proved the reconnect took —
@@ -2180,48 +2723,25 @@ export class Service {
       }
       workloads.push(ws)
 
-      // A live DevSpace session can survive a replacement pod or container.
-      // The old app process cannot: re-arm its configured command once for
-      // the new ready generation, without restarting or deploying the parent.
-      // Only the session's own pods count: after a deploy the Helm pod is ready
-      // first, and its swap for the DevSpace pod is not a restart of the app.
-      const sessionPods = devSessionPods(ws.pods)
+      const previous = this.states.get(id)?.workloads.find((w) => w.type === ws.type)
+      if (!ws.unreachable && (ws.pods.length === 0 || ws.pods.some((pod) => !pod.ready))) {
+        const incident = latestTermination([previous?.lastTermination, ws.lastTermination])
+        if (incident) ws.lastTermination = incident
+      }
+      const podNode =
+        ws.pods.find((pod) => pod.name === ws.lastTermination?.pod)?.node ??
+        ws.pods.find((pod) => pod.node)?.node
+      if (podNode) this.lastPodNodes.set(key, { node: podNode, namespace: scoped.namespace })
       const devNode = ws.pods.find((p) => p.name.includes('-devspace') && p.node)?.node
       if (devNode) this.lastDevNodes.set(key, devNode)
-      const readyGeneration = sessionPods
-        .filter((pod) => pod.ready)
-        .map((pod) => `${pod.name}:${pod.restartCount}`)
-        .sort()
-        .join(',')
-      if (ws.status === 'RUNNING_MANAGED' && readyGeneration) {
-        const previousGeneration = this.readyPodGenerations.get(key)
-        this.readyPodGenerations.set(key, readyGeneration)
-        if (
-          previousGeneration !== undefined &&
-          previousGeneration !== readyGeneration &&
-          !this.store.getPendingStartup(key)
-        ) {
-          const startup = this.store.getStartup(id, startupPodType(repo, type))
-          if (startup) this.store.setPendingStartup(key, startup)
-        }
-      } else if (!exists) {
-        this.readyPodGenerations.delete(key)
-      }
-
-      // Once the dev session's pod is up, fire any queued startup command into
-      // the session (the initial dev pod) — one shot per start.
-      const pending = this.store.getPendingStartup(key)
-      if (ws.status === 'RUNNING_MANAGED' && sessionPods.some((pod) => pod.ready) && pending) {
-        if (this.devShellOpen(key)) {
-          this.stopShellWatch(key)
-          this.startupReadySince.delete(key)
-          this.store.setPendingStartup(key, undefined)
-          this.scheduleStartup(scoped, key, pending)
-        } else this.watchShell(id, key)
-      } else {
-        this.startupReadySince.delete(key)
-        this.stopShellWatch(key)
-      }
+      if (!exists && this.store.getStartupPod(key)) this.store.setStartupPod(key, undefined)
+      this.reconcileStartup(
+        id,
+        key,
+        scoped,
+        ws.status === 'RUNNING_MANAGED' && !ws.unreachable ? devSessionPods(ws.pods) : [],
+        this.store.getStartup(id, startupPodType(repo, type)),
+      )
       if (exists) {
         // The session is present (alive or a dead/crashed shell). Keep its pane
         // mirrored to the on-disk dev log — a forensic record of the session
@@ -2247,15 +2767,126 @@ export class Service {
     const state = assembleState(repo, workloads, Date.now())
     // A pass that outlived its repo (replica deleted mid-pass) must not
     // re-list it.
-    if (!this.repos.has(id)) return state
+    if (this.repos.get(id) !== repo) return state
     this.applyStartupCommands(state)
     this.applyState(state)
-    if (repo.parentId && state.pods.length > 0) {
+    if (repo.parentId) {
       const rec = this.store.getReplica(id)
-      if (rec && !rec.ingressApplied)
+      const route = rec?.route
+      if (route && (route.state === 'pending' || route.state === 'active')) {
+        const target = workloads.find((w) => w.type === route.workload)
+        const key = workloadKey(id, route.workload || undefined)
+        if (target && !target.unreachable && !this.pausedSessions.has(key)) {
+          if (route.state === 'pending' && target.hasSession) {
+            // A ready replacement can still be serving the reused parent image's code.
+            const synced = this.hasInitialSync(key)
+            if (synced && devSessionReady(target.pods, synced)) {
+              await this.replicaRoutes
+                .activate(id, route, devSessionPods(target.pods))
+                .catch((error: unknown) =>
+                  this.replicaRoutes.reportActivationError(id, route.token, error),
+                )
+            }
+          } else if (route.state === 'active') {
+            const reconcile = target.hasSession
+              ? this.replicaRoutes.releaseIfChanged(id, route)
+              : this.replicaRoutes.release(id, route)
+            await reconcile.catch(() => undefined)
+          }
+        }
+      }
+      if (rec && !rec.ingressApplied && state.pods.length > 0)
         await this.applyReplicaIngress(repo, rec).catch(() => undefined)
     }
-    return state
+    return this.withReplicaRoutes(state)
+  }
+
+  private hasInitialSync(key: string): boolean {
+    const generation = this.sessionGenerations.get(key) ?? 0
+    const file = this.devLogPath(key)
+    let size: number
+    try {
+      size = statSync(file).size
+    } catch {
+      this.initialSyncState.delete(key)
+      return false
+    }
+    const prev = this.initialSyncState.get(key)
+    if (prev && prev.generation === generation && prev.offset <= size && prev.synced) {
+      return true
+    }
+    const startOffset =
+      prev && prev.generation === generation && prev.offset <= size ? prev.offset : 0
+    const scanned = scanFileLines(file, startOffset, initialSyncDone)
+    if (!scanned) return false
+    this.initialSyncState.set(key, {
+      generation,
+      offset: scanned.nextOffset,
+      synced: scanned.matched,
+    })
+    return scanned.matched
+  }
+
+  private async repairApiService(repo: Repo, key: string, session: SessionState): Promise<void> {
+    const type =
+      repo.varDefaults?.WORKLOAD_TYPE ??
+      repo.workloadType ??
+      (repo.codeArea === 'backend' ? 'api' : undefined)
+    if (type !== 'api' || this.pausedSessions.has(key)) return
+    const generation = this.sessionGenerations.get(key)
+    const namespace = repo.namespace || (await this.contextNamespace()) || 'default'
+    const target = `${repo.configPath}:${namespace}:${session.createdAt ?? ''}`
+    let releases = this.sessionHelmReleases.get(key)
+    if (releases?.target !== target) {
+      releases = { target, names: await this.releaseNames({ ...repo, namespace }) }
+      this.sessionHelmReleases.set(key, releases)
+    }
+    for (const name of releases.names) {
+      const service = await this.kubectl(
+        'kubectl',
+        ['get', 'service', name, '-n', namespace, '-o', 'json'],
+        { timeoutMs: 10_000 },
+      )
+      if (service.code !== 0) continue
+      const live = JSON.parse(service.stdout) as {
+        metadata?: { resourceVersion?: string }
+        spec?: { type?: string; externalName?: string }
+      } | null
+      const version = live?.metadata?.resourceVersion
+      if (live?.spec?.type !== 'ExternalName' || !version) continue
+
+      const manifest = await this.kubectl('helm', ['get', 'manifest', name, '-n', namespace], {
+        timeoutMs: 10_000,
+      })
+      if (manifest.code !== 0) continue
+      const desired = clusterIPService(manifest.stdout, name, namespace)
+      if (!desired) continue
+      if (
+        this.stopped ||
+        this.pausedSessions.has(key) ||
+        generation !== this.sessionGenerations.get(key)
+      )
+        return
+
+      // Reject stale reads if Helm or another reconcile touched the Service.
+      const patch = [
+        { op: 'test', path: '/metadata/resourceVersion', value: version },
+        { op: 'test', path: '/spec/type', value: 'ExternalName' },
+        ...(live.spec.externalName !== undefined
+          ? [{ op: 'remove', path: '/spec/externalName' }]
+          : []),
+        { op: 'add', path: '/spec/type', value: 'ClusterIP' },
+        { op: 'add', path: '/spec/selector', value: desired.selector },
+        { op: 'add', path: '/spec/ports', value: desired.ports },
+      ]
+      const repaired = await this.kubectl(
+        'kubectl',
+        ['patch', 'service', name, '-n', namespace, '--type=json', '-p', JSON.stringify(patch)],
+        { timeoutMs: 10_000 },
+      )
+      if (repaired.code === 0)
+        this.hubFor(key).push(`✓ repaired Service ${namespace}/${name} to ClusterIP`)
+    }
   }
 
   /** Every name that can claim pods this pass — repo names plus their
@@ -2297,6 +2928,7 @@ export class Service {
   private async reconcilePassOnce(): Promise<RepoState[]> {
     const authSync = this.auth.syncContext?.()
     if (authSync) await authSync.catch(() => undefined)
+    await this.replicaRoutes.recover()
     this.pruneMissingCheckouts()
     // Share one cluster snapshot + one session map across the pass — repos in
     // the same namespace reuse a single kubectl query instead of one each.
@@ -2339,6 +2971,49 @@ export class Service {
     return (
       session.createdAt !== undefined && Date.now() - session.createdAt >= STALE_NO_POD_SESSION_MS
     )
+  }
+
+  private async recoverEmptyRollout(
+    repo: Repo,
+    key: string,
+    session: SessionState | undefined,
+    deployment: DeploymentInfo | undefined,
+  ): Promise<void> {
+    if (!deployment || this.stopped) {
+      this.emptyDevRollouts.delete(key)
+      return
+    }
+    const now = Date.now()
+    const target = JSON.stringify([repo.namespace, deployment.name, session?.createdAt])
+    const previous = this.emptyDevRollouts.get(key)
+    if (previous?.target !== target) {
+      this.emptyDevRollouts.set(key, { target, since: now, attempted: false })
+      return
+    }
+    if (previous.attempted || now - previous.since < EMPTY_DEV_ROLLOUT_MS) return
+
+    const namespace = repo.namespace || (await this.contextNamespace()) || 'default'
+    if (this.ownership && !(await this.ownership.owns(repo, namespace).catch(() => false))) return
+    if (
+      this.stopped ||
+      this.transitions.has(key) ||
+      this.pausedSessions.has(key) ||
+      this.emptyDevRollouts.get(key) !== previous ||
+      previous.attempted
+    )
+      return
+    previous.attempted = true
+
+    const hub = this.hubFor(key)
+    hub.push(
+      `! restarting rollout for ${deployment.name}: desired replicas but no pods for five minutes`,
+    )
+    const result = await this.kubectl(
+      'kubectl',
+      ['rollout', 'restart', `deployment/${deployment.name}`, '-n', namespace],
+      { timeoutMs: 15_000 },
+    ).catch(() => undefined)
+    if (result?.code !== 0) hub.push(`✗ rollout restart failed for ${deployment.name}`)
   }
 
   /** Kick off an auto-reconnect for a dead dev session whose pod still runs.
@@ -2627,6 +3302,16 @@ export class Service {
   /** Conditions are OR'd. Poll locally until matched, blocked, or the deadline.
    * Without a cursor, log watching starts at this call's first observation. */
   async wait(id: string, opts: WaitOptions): Promise<WaitResult> {
+    const result = await this.waitForCondition(id, opts)
+    const state = this.states.get(id)
+    if (!state) return result
+    const { type, key, repo } = this.scoped(id, opts.workload)
+    const workload = state.workloads.find((w) => w.type === (type ?? ''))
+    const diagnostics = workload && (await this.workloadDiagnostics(repo, key, workload))
+    return diagnostics ? { ...result, diagnostics } : result
+  }
+
+  private async waitForCondition(id: string, opts: WaitOptions): Promise<WaitResult> {
     if (!opts.contains && !opts.status && !opts.ready && !opts.http)
       throw new Error('wait needs at least one condition: contains, status, ready, or http')
     const wantStatus = opts.status?.toUpperCase()
@@ -2932,7 +3617,11 @@ export class Service {
   // ---- kubernetes auth (owned by AuthManager, surfaced over /auth) ----
   authState(): AuthState {
     const aws = this.awsCreds.status()
-    return { ...this.auth.snapshot(), aws, awsLoginUrl: aws.loginUrl }
+    return {
+      ...this.auth.snapshot(),
+      aws,
+      awsLoginUrl: aws.state === 'pending' ? aws.loginUrl : undefined,
+    }
   }
 
   /** Kick off one explicit login without holding the HTTP request open. The
@@ -2966,6 +3655,7 @@ export class Service {
     // from tick one instead of racing kubelogins at boot.
     await this.auth.init().catch(() => undefined)
     this.rescan()
+    void this.testRuns.recover().catch((error: unknown) => console.error(error))
     await this.reconcileAll()
     this.stopped = false
     await this.sandboxes.recover()
@@ -3011,6 +3701,10 @@ export class Service {
     for (const t of this.tailers.values()) t.stop()
     this.terms.closeAll()
   }
+}
+
+function publicReplica({ route, ...record }: ReplicaRecord): ReplicaInfo {
+  return route ? { ...record, route: publicRoute(record.id, route) } : record
 }
 
 function nonEmptyLines(text: string): string[] {
